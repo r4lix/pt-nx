@@ -159,6 +159,7 @@ bool SceneRenderer::CreateUpscaleTargets(VkExtent2D render, VkExtent2D output) {
 void SceneRenderer::DestroyUpscaleTargets() {
     vk::Context& ctx = renderer_->Context();
     RenderTarget* targets[] = {&motion_, &reactive_, &opaque_, &handy_factor_, &exposure_image_, &upscaled_, &post_hdr_, &post_depth_, &post_object_velocity_};
+    exposure_image_value_ = -1.0f;
     for (RenderTarget* t : targets) {
         ctx.DestroyImage(t->image);
         *t = RenderTarget{};
@@ -449,6 +450,7 @@ void SceneRenderer::RecordUpscale(VkCommandBuffer cmd, float dt) {
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cmd, exposure_image_.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
     UseTargets(cmd, {{&exposure_image_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+    exposure_image_value_ = exposure_;
     bool upscaled = false;
     if (up_.backend) {
         UseTargets(cmd, {{&hdr_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},

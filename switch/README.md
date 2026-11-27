@@ -129,7 +129,8 @@ Set them from `romfs:/test_env.txt` inside an experiment .nro (one `NAME=VALUE` 
 assembly, `PT_SIZE_CYCLE=512x288,960x540,...` sweeps sizes, `PT_LOCK30=0`, `PT_OVERLAY=1`, `PT_LIGHT_FULL=1`, `PT_PROBE_FULL=1`,
 `PT_VFX_FULL=1`, `PT_GBUFFER_EARLY=0`, `PT_GBUFFER_VARIANTS=0`, `PT_SHARPEN=0`, `PT_SHADOW_CACHE=0`, `PT_PROBE_CULL=0` turn single optimisations off for A/B runs.
 `PT_PIPELINE_CACHE=0` (no pipeline cache), `PT_GBUFFER_ASYNC=0` (G-buffer variants built in the frame), `PT_PROBE_LIST=0` (one box per probe),
-`PT_MODEL_OCCLUSION=0` (models behind occluders drawn too) likewise. Clocks for a run: `PT_GPU_MHZ=<n>`
+`PT_MODEL_OCCLUSION=0` (models behind occluders drawn too), `PT_POST_LEAN=0` (the flare target cleared and read every frame,
+the colour LUT as its own pass; see Post-processing below) likewise. Clocks for a run: `PT_GPU_MHZ=<n>`
 (a fixed GPU clock), `PT_MEM_MHZ=<n>` (memory), `PT_AUTO_CLOCK=1`, `PT_GPU_MAX_MHZ=<n>`, `PT_CLOCK_OUTSIDE=<MHz>,<s>` (a GPU clock set at
 start as if by the clock manager, handed back at `<s>`: Automatic has to notice and take over), `PT_CPU_OUTSIDE=<MHz>` (a CPU clock set at
 start the same way: Automatic's CPU floor), `PT_CPU_MAX_MHZ=<n>`; sweeps that log the GPU time per step (12 s each from
