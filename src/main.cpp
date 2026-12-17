@@ -1320,15 +1320,27 @@ void ApplyFidelity(App& app, bool on) {
 }
 
 // Frame generation: each rendered frame is shown after one generated between it and the previous (two images, one VBlank each). It needs the 30 fps
-// pacing and a fixed scene size (the generator is built for one size), so the lock goes on and the adaptive size off.
+// pacing and a fixed scene size (the generator is built for one size), so the lock goes on and the adaptive size off. Turning it off puts both
+// back as they were before it (after a restart with it on, to the defaults: the lock's default, the adaptive size on).
 void ApplyFrameGen(App& app, bool on) {
+    static bool lock30_before = SwitchGfx{}.lock30;
+    static bool dynamic_before = true;
+    if (on && !g_switch_gfx.frame_gen) {
+        lock30_before = g_switch_gfx.lock30;
+        dynamic_before = g_switch_gfx.dynamic;
+    }
+    const bool was_on = g_switch_gfx.frame_gen;
     g_switch_gfx.frame_gen = on;
     app.renderer.SetFrameGeneration(on);
     pt_switch_lsfg_set_flow(g_switch_gfx.lsfg_flow);
     if (on) {
         g_switch_gfx.lock30 = true;
         g_switch_gfx.dynamic = false;
+    } else if (was_on) {
+        g_switch_gfx.lock30 = lock30_before;
+        g_switch_gfx.dynamic = dynamic_before;
     }
+    pt::LogInfo("switch: frame generation {}, lock30 {}, dynamic {}", on ? "on" : "off", g_switch_gfx.lock30, g_switch_gfx.dynamic);
     SaveSwitchConfig();
 }
 

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <string>
 
 #include "engine/core/log.h"
@@ -1718,9 +1719,28 @@ void SceneRenderer::RecordGBuffer(VkCommandBuffer cmd, const ViewSetup& view) {
                                     d.tint.a <= 1.5f;
         (early_z && gbuffer_early_ && cannot_discard ? gbuffer_safe_ : gbuffer_rest_).push_back(&d);
     }
-    std::sort(gbuffer_safe_.begin(), gbuffer_safe_.end(), [&](const Draw* a, const Draw* b) {
-        return glm::distance(a->center, view.eye) - a->radius < glm::distance(b->center, view.eye) - b->radius;
-    });
+    // Nearest first, on keys computed once. A draw whose bounds are not finite gives a NaN key, and a comparison with NaN is not a strict
+    // weak ordering: std::sort may then walk past the start of the array and read neighbouring memory. Such draws sort last.
+    gbuffer_order_.clear();
+    for (const Draw* d : gbuffer_safe_) {
+        float key = glm::distance(d->center, view.eye) - d->radius;
+        if (!std::isfinite(key)) {
+            static uint32_t reported = 0;
+            if (reported < 8) {
+                ++reported;
+                LogError("gbuffer: draw with bounds that are not finite (center {:.3f} {:.3f} {:.3f}, radius {:.3f}, material {}, skin base {}, "
+                         "translation {:.3f} {:.3f} {:.3f}); drawn last",
+                         d->center.x, d->center.y, d->center.z, d->radius, d->material, d->skin_base, d->transform[3].x, d->transform[3].y,
+                         d->transform[3].z);
+            }
+            key = std::numeric_limits<float>::max();
+        }
+        gbuffer_order_.emplace_back(key, d);
+    }
+    std::sort(gbuffer_order_.begin(), gbuffer_order_.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t i = 0; i < gbuffer_order_.size(); ++i) {
+        gbuffer_safe_[i] = gbuffer_order_[i].second;
+    }
     if (!gbuffer_safe_.empty()) {
         // One early-Z pipeline per material flag set (constant_id 0/1 of gbuffer_main.glsl: no run-time flag branches, no fetches the material does
         // not use, no tear path). Built on first use, one at a time on a worker thread (PT_GBUFFER_ASYNC=0: in the frame, one per frame); the

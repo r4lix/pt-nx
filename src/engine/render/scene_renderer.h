@@ -628,6 +628,7 @@ private:
     std::vector<Draw> draws_;
     std::vector<const Draw*> gbuffer_safe_;  // RecordGBuffer scratch: draws that cannot discard, sorted nearest first
     std::vector<const Draw*> gbuffer_rest_;
+    std::vector<std::pair<float, const Draw*>> gbuffer_order_;  // the sort keys of gbuffer_safe_ (distance to the eye minus radius)
     std::vector<ShadowView> shadow_views_;
     std::vector<uint32_t> probe_order_;
     std::vector<const SceneLight*> light_sources_;
