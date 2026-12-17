@@ -116,6 +116,12 @@ behind occluders, G-buffer 5.3 -> 4.7 ms, scene 28.6 -> 27.95 ms; facing the wal
 ms, scene 27.65 -> 26.7 ms. Screenshots with and without differ only by the usual frame-to-frame noise. The log prints the counts every 10 s
 ("models:").
 
+**Door stutter and post-processing** (Luke Warner). A change of the scene size (the adaptive size, a door scene) no longer waits for the GPU:
+the old targets are kept until the frame still in flight is done. The lens flare target is cleared and read only on frames that draw a
+flare; when no anti-aliasing, depth of field or motion blur runs between the tonemap and the colour LUT, the tonemap pass applies the LUT
+itself (one full-screen pass fewer); the colour banding canceller (cutscenes) takes its depth texels with one gather instead of four
+fetches. `PT_POST_LEAN=0` brings back the flare clear and the LUT pass for A/B runs. Not measured on the console yet.
+
 Compiled pipelines are kept in `sdmc:/switch/pt/save/pipelines/` (one file per .nro, checked against the .nro's size and date and a checksum),
 so later starts skip NVK's compiles; the G-buffer's material variants, which appear while playing, are built on a worker thread instead of
 in the frame (5-35 ms each on the console's CPU).

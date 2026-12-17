@@ -40,6 +40,7 @@ Saves are written to `sdmc:/switch/pt/save`.
 ## Credits
 
 - [LoreanXavier](https://github.com/LoreanXavier/pt-pc): the P.T. PC Port this is built on.
+- [Luke Warner](https://github.com/LukeWarnut/pt-nx) (LukeWarnut): the door stutter fix and the post-processing optimizations.
 - [nxvk](https://github.com/PalindromicBreadLoaf/nxvk) by PalindromicBreadLoaf: Vulkan on the Switch, through Mesa's NVK driver.
 - [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) by PancakeTAS: the frame generation backend, as used on the Switch by [NetherSX2_nx](https://github.com/NaGaa95/NetherSX2_nx) (NaGaa95).
 - [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/) by THS: the frame generation itself, read from your own `Lossless.dll`.

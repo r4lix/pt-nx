@@ -102,6 +102,8 @@ SDK (or Docker) for the shaders.
 ## Credits and licences
 
 - **LoreanXavier**, the P.T. PC Port this is built on (MIT). The original README is [README-PC.md](README-PC.md).
+- **Luke Warner** ([LukeWarnut](https://github.com/LukeWarnut/pt-nx)): the door stutter fix (render-size changes no longer wait for the
+  GPU) and the post-processing optimizations.
 - **nxvk** by PalindromicBreadLoaf: Vulkan on the Switch (Mesa NVK; new files GPL-2.0-or-later, Mesa files under their own
   licences). The release was built with nxvk revision `556cc2e`.
 - **lsfg-vk** (GPL-3.0-or-later), the frame generation backend, here as used by NetherSX2_nx.
