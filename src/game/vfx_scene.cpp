@@ -127,7 +127,11 @@ vfx::LightBlock LightBlockAt(const SceneLighting& lighting, const glm::vec3& cen
         float score = 0.0f;
         float cone = 1.0f;
     };
-    std::vector<Candidate> candidates;
+    // Called for every particle of some effects, so no heap allocation here: the three best lights and probes are kept in place, in the
+    // order a stable sort would give (the earlier one first on equal keys). Allocations here stalled on the allocator's lock while the next
+    // stage was read in the background (a 1-2 s slowdown by the hallway window).
+    Candidate candidates[3];
+    size_t candidate_count = 0;
     for (const SceneLight& l : lighting.lights) {
         if ((l.type != LightType::Point && l.type != LightType::Spot) || (l.hidden_views & 1u) != 0 || l.outer_range <= 0.0f) {
             continue;
@@ -146,10 +150,20 @@ vfx::LightBlock LightBlockAt(const SceneLighting& lighting, const glm::vec3& cen
         const float d = std::max(dist, l.inner_range);
         const float r = l.outer_range + radius;
         const float falloff = 1.0f / std::max(d * d, 1.0e-12f) - d * d / std::max(r * r * r * r, 1.0e-12f);
-        candidates.push_back({&l, glm::length(l.intensity) * cone * falloff, cone});
+        const Candidate candidate{&l, glm::length(l.intensity) * cone * falloff, cone};
+        size_t at = candidate_count;
+        while (at > 0 && candidate.score > candidates[at - 1].score) {
+            --at;
+        }
+        if (at < 3) {
+            for (size_t k = std::min<size_t>(candidate_count, 2); k > at; --k) {
+                candidates[k] = candidates[k - 1];
+            }
+            candidates[at] = candidate;
+            candidate_count = std::min<size_t>(candidate_count + 1, 3);
+        }
     }
-    std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
-    for (size_t k = 0; k < 3 && k < candidates.size(); ++k) {
+    for (size_t k = 0; k < candidate_count; ++k) {
         const SceneLight& l = *candidates[k].light;
         const float range = l.outer_range + l.dimmer;
         block.position[block.count] = l.position;
@@ -157,27 +171,40 @@ vfx::LightBlock LightBlockAt(const SceneLighting& lighting, const glm::vec3& cen
         block.inv_r4[block.count] = 1.0f / std::max(range * range * range * range, 1.0e-12f);
         ++block.count;
     }
-    std::vector<const SceneProbe*> probes;
+    const SceneProbe* probes[3] = {nullptr, nullptr, nullptr};
+    size_t probe_count = 0;   // kept (at most 3)
+    size_t probes_inside = 0;  // all probes whose box holds the center
     for (const SceneProbe& p : lighting.probes) {
         const glm::vec3 q = glm::vec3(p.world_to_box * glm::vec4(center, 1.0f));
-        if (glm::all(glm::lessThanEqual(glm::abs(q), glm::vec3(1.0f + 1.0e-3f)))) {
-            probes.push_back(&p);
+        if (!glm::all(glm::lessThanEqual(glm::abs(q), glm::vec3(1.0f + 1.0e-3f)))) {
+            continue;
+        }
+        ++probes_inside;
+        size_t at = probe_count;
+        while (at > 0 && p.priority < probes[at - 1]->priority) {
+            --at;
+        }
+        if (at < 3) {
+            for (size_t k = std::min<size_t>(probe_count, 2); k > at; --k) {
+                probes[k] = probes[k - 1];
+            }
+            probes[at] = &p;
+            probe_count = std::min<size_t>(probe_count + 1, 3);
         }
     }
-    std::stable_sort(probes.begin(), probes.end(), [](const SceneProbe* a, const SceneProbe* b) { return a->priority < b->priority; });
     float weights[3] = {0.0f, 0.0f, 0.0f};
     float left = 1.0f;
     float total = 0.0f;
-    for (size_t k = 0; k < 3 && k < probes.size(); ++k) {
+    for (size_t k = 0; k < probe_count; ++k) {
         const SceneProbe& p = *probes[k];
         const glm::vec3 q = glm::vec3(p.world_to_box * glm::vec4(center, 1.0f));
         const glm::vec3 f = glm::min(glm::clamp((1.0f - q) * p.positive_scale, 0.0f, 1.0f), glm::clamp((1.0f + q) * p.negative_scale, 0.0f, 1.0f));
-        weights[k] = probes.size() == 1 ? 1.0f : left * p.weight * f.x * f.y * f.z;
+        weights[k] = probes_inside == 1 ? 1.0f : left * p.weight * f.x * f.y * f.z;
         left -= weights[k];
         total += weights[k];
     }
     if (total >= 1.0e-5f) {
-        for (size_t k = 0; k < 3 && k < probes.size(); ++k) {
+        for (size_t k = 0; k < probe_count; ++k) {
             const std::array<glm::vec3, 9>& sh = probes[k]->sh;
             block.sky += weights[k] / total * glm::max(sh[0] + sh[2] + 2.0f * sh[6], glm::vec3(0.0f));
         }
