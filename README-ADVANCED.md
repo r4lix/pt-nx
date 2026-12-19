@@ -57,8 +57,8 @@ the GPU clock here. There are two ways to get there:
 
 - **Let the game raise them** (the default): **Automatic** under **GPU clock** in the Minus menu. While frames are too slow it raises the GPU, the
   CPU and the memory, up to its ceilings; your clock manager's own setting stays the floor, and it only goes as far as the
-  clock manager allows. The **Automatic ceiling** starts at 1152 MHz and the CPU ceiling at 1785 MHz, the console's own
-  boost rate.
+  clock manager allows. The **Automatic ceiling** starts at 921 MHz for the GPU and 1887 MHz for the CPU, and it
+  asks for the memory up to 2000 MHz.
 - **Or set the clocks in your clock manager** and choose **System** under **GPU clock**, which leaves them to it.
 
 A fixed GPU rate can also be picked in the same menu.

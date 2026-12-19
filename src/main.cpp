@@ -113,8 +113,8 @@ extern "C" void pt_switch_release_cpu_clock();
 // GPU clock control: see ReadSwitchClockConfig
 struct SwitchClockConfig {
     unsigned gpu_mhz = 0;
-    unsigned max_mhz = 1152;  // the automatic clock's GPU ceiling: what the port was tuned at (clock managers clamp it to what they allow)
-    unsigned cpu_max_mhz = 1785;  // the automatic clock's CPU ceiling (1785: the console's own boost rate, no overclock needed)
+    unsigned max_mhz = 921;   // the automatic clock's GPU ceiling (an OLED with a clock manager holds it in handheld play; clamped to what it allows)
+    unsigned cpu_max_mhz = 1887;  // the automatic clock's CPU ceiling (above 1785, the console's own boost rate, a clock manager is needed)
     bool automatic = true;    // new players get the automatic clock; switch.ini keeps their choice afterwards
     unsigned applied_mhz = 0;  // the clock we last set: held (re-applied when the system changes it)
     unsigned pinned_w = 0;     // --render-size=WxH: a fixed scene render size (no adaptation), for comparable measurements
@@ -123,18 +123,24 @@ struct SwitchClockConfig {
 SwitchClockConfig g_clock_config;
 
 // Automatic clock: the GPU shares the console's memory, and handheld mode runs it at 1331 MHz. While the automatic clock holds the GPU above
-// its floor it keeps the memory at 1600 MHz at least (the console's own docked rate, so every console runs it): asked whenever the memory is
-// found below that (also after the clock manager's own setting dropped it), never lowered (a higher rate set in the clock manager stays). On
-// a Switch Lite in the hallway at 1152 MHz: 30.5 -> 28.0 ms of GPU time. Handed back when the automatic clock returns to its floor, at exit,
-// or when "System" is picked.
+// its floor it keeps the memory at kAutoMemMhz at least: the highest rate the console lists up to 2000 MHz (1600, its own docked rate, on a
+// console without a memory overclock), asked whenever the memory is found below that (also after the clock manager's own setting dropped
+// it), never lowered (a higher rate set in the clock manager stays). On a Switch Lite in the hallway at 1152 MHz, 1331 -> 1600: 30.5 -> 28.0
+// ms of GPU time. Handed back when the automatic clock returns to its floor, at exit, or when "System" is picked.
+constexpr unsigned kAutoMemMhz = 2000;
 void BoostMemoryForAutoClock() {
     static std::chrono::steady_clock::time_point last{};
     const auto now_tp = std::chrono::steady_clock::now();
     if (last != std::chrono::steady_clock::time_point{} && now_tp - last < std::chrono::seconds(5)) return;  // one request in 5 s at most
     const unsigned now = pt_switch_mem_hz() / 1000000u;
-    if (now == 0 || now >= 1600) return;
+    static unsigned highest = 0;  // once a request got nothing higher: the console's top rate, not asked for again
+    if (now == 0 || now >= kAutoMemMhz || (highest && now >= highest)) return;
     last = now_tp;
-    const unsigned got = pt_switch_set_mem_mhz(1600);
+    const unsigned got = pt_switch_set_mem_mhz(kAutoMemMhz);
+    if (got <= now) {
+        highest = now;
+        return;
+    }
     pt::LogInfo("clocks: memory {} -> {} MHz with the automatic GPU clock", now, got);
 }
 
@@ -154,6 +160,7 @@ struct SwitchGfx {
     int aa = 3;                // anti-aliasing: 0 off, 1 FXAA, 2 SMAA 1x, 3 TAA (default); the Minus menu sets it, switch.ini keeps it
     int shadow_tile = 1024;    // shadow map size per light in pixels (512, 1024, 1536, 2048): the Minus menu sets it, switch.ini keeps it
     float target_ms = 30.0f;   // scene GPU budget per frame: 33.3 ms minus the composite/UI (measured ~1.1 ms: whole-frame minus scene GPU) minus margin
+    int min_level = 5;         // with the 30 fps lock the dynamic size goes no lower than this (5 = 896x504: below it the picture turns blocky); switch.ini min_size
 };
 SwitchGfx g_switch_gfx;
 struct FrameAcc {
@@ -1279,6 +1286,7 @@ void SaveSwitchConfig() {
     out << "fidelity=" << (g_switch_gfx.fidelity ? 1 : 0) << "\n";
     out << "size=" << kSwitchSizes[g_switch_gfx.level].width << "x" << kSwitchSizes[g_switch_gfx.level].height << "\n";
     out << "budget_ms=" << g_switch_gfx.target_ms << "\n";
+    out << "min_size=" << kSwitchSizes[g_switch_gfx.min_level].width << "x" << kSwitchSizes[g_switch_gfx.min_level].height << "\n";
     out << "shadow_tile=" << g_switch_gfx.shadow_tile << "\n";
     out << "aa=" << g_switch_gfx.aa << "\n";
     out << "gpu_mhz=" << (g_clock_config.automatic ? 0u : g_clock_config.gpu_mhz) << "\n";
@@ -1365,8 +1373,16 @@ void DrawSwitchSection(App& app) {
         ImGui::SetTooltip(g_switch_gfx.frame_gen ? "Frame generation needs the 30 fps lock: turn it off below to change this."
                                                   : "Every frame stays on screen two VBlanks: a steady 30 fps.");
     }
+    // frame generation is built for one scene size: with it on, every size step reopened its context (~25 ms) on top of the new targets, a
+    // 80-100 ms frame every few seconds (OLED, 1.0.3 play test): the size stays fixed while it is on (the automatic clock still follows)
+    ImGui::BeginDisabled(g_switch_gfx.frame_gen);
     ImGui::Checkbox("Dynamic resolution", &g_switch_gfx.dynamic);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The scene render size follows the GPU time (steps between the sizes below).");
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(g_switch_gfx.frame_gen ? "Frame generation needs a fixed scene size (every size change rebuilds it, a short hitch): "
+                                                   "turn it off below to change this."
+                                                 : "The scene render size follows the GPU time (steps between the sizes below).");
+    }
     ImGui::BeginDisabled(!g_switch_gfx.dynamic || !g_switch_gfx.lock30);
     ImGui::SliderFloat("Scene GPU budget ms (30 fps lock)", &g_switch_gfx.target_ms, 20.0f, 32.0f, "%.0f");
     ImGui::EndDisabled();
@@ -4817,7 +4833,7 @@ int RunGame(App& app, pt::Vfs& vfs) {
                 // our 384 MHz held), the automatic clock follows it, and since no request of ours holds it, the clock found is also the new
                 // floor. (Switch Lite, Horizon OC: the overlay's 1152 MHz was dropped to 307 MHz a few seconds in, and the automatic clock,
                 // still counting on 1152, its ceiling, never raised it.) When a request of ours did not hold, raises wait 30 s, so a clock
-                // capped elsewhere is not asked for again and again. Above the floor the memory is kept at 1600 MHz at least
+                // capped elsewhere is not asked for again and again. Above the floor the memory is kept at kAutoMemMhz at least
                 // (BoostMemoryForAutoClock).
                 static std::chrono::steady_clock::time_point last_request{}, raise_blocked_until{}, last_read{};
                 static int other_rate = -1, other_reads = 0;
@@ -5244,6 +5260,8 @@ int RunGame(App& app, pt::Vfs& vfs) {
                     const double fixed = std::min(gpu * 0.5, static_cast<double>(st.pass_ms[0]) + 1.8);  // shadows and per-pass overheads
                     auto predict = [&](double cost, int from, int to) { return fixed + std::max(0.0, cost - fixed) * pixels(to) / pixels(from); };
                     const int level = g_switch_gfx.level;
+                    // with the 30 fps lock: no lower than min_size (the GPU clock rises first; past both the frame rate gives way, not the picture)
+                    const int lowest_level = g_switch_gfx.lock30 ? std::max(g_switch_gfx.min_level, level) + 1 : kSwitchLevels;
                     int target = level;
                     int clock_target = clock_index;
                     bool slow = false;
@@ -5265,10 +5283,10 @@ int RunGame(App& app, pt::Vfs& vfs) {
                                        v[5] * rates[clock_index] / rates[clock_target] > budget * 0.85) {
                                     ++clock_target;
                                 }
-                            } else if (level + 1 < kSwitchLevels) {
+                            } else if (level + 1 < lowest_level) {
                                 const double cost = v[5];
                                 target = level + 1;
-                                while (target + 1 < kSwitchLevels && predict(cost, level, target) > budget * 0.92) ++target;
+                                while (target + 1 < lowest_level && predict(cost, level, target) > budget * 0.92) ++target;
                                 blocked_until[level] = now_s + 10.0;
                             }
                         }
@@ -5625,10 +5643,15 @@ void ReadSwitchClockConfig(int& argc, char** argv) {
                 for (int i = 0; i < kSwitchLevels; ++i) {
                     if (kSwitchSizes[i].width == width) g_switch_gfx.level = i;
                 }
+            } else if (key == "min_size") {
+                for (int i = 0; i < kSwitchLevels; ++i) {
+                    if (kSwitchSizes[i].width == value) g_switch_gfx.min_level = i;
+                }
             } else if (key == "budget_ms") g_switch_gfx.target_ms = std::clamp(std::strtof(line.c_str() + eq + 1, nullptr), 12.0f, 33.0f);
         }
     }
     // test settings that win over a saved switch.ini (experiment .nro files): PT_BUDGET_MS=<ms>, PT_DYNAMIC=1 (dynamic size on, LSFG off)
+    if (g_switch_gfx.frame_gen) g_switch_gfx.dynamic = false;  // a fixed size with frame generation (see the Minus menu)
     if (const char* v = std::getenv("PT_BUDGET_MS")) g_switch_gfx.target_ms = std::clamp(std::strtof(v, nullptr), 12.0f, 33.0f);
     if (const char* v = std::getenv("PT_AA")) g_switch_gfx.aa = std::clamp(std::atoi(v), 0, 3);  // test override of switch.ini (0 off, 1 FXAA, 2 SMAA, 3 TAA)
     if (const char* v = std::getenv("PT_TAA"); v && std::atoi(v) != 0) g_switch_gfx.aa = 3;
