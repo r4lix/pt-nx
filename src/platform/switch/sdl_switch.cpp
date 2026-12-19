@@ -649,6 +649,8 @@ static bool g_socket_up = false;
 // itself, or Home says "The software was closed because an error occurred". From hbmenu the .nro still returns to its loader.
 static bool g_as_title = false;
 
+static bool g_exit_locked = false;
+
 extern "C" void userAppInit(void) {
     {
         u64 pid = 0;
@@ -657,6 +659,12 @@ extern "C" void userAppInit(void) {
             __nx_applet_exit_mode = 1;
             g_as_title = true;
         }
+    }
+    // Closing the game from HOME terminated the process before userAppExit could hand the clock manager's overrides back, and Horizon OC
+    // kept the game's clocks afterwards. With the exit locked, HOME -> Close arrives as an exit request instead: appletMainLoop returns
+    // false, the game quits as through its own menu, and userAppExit releases the clocks (then unlocks).
+    if (appletGetAppletType() == AppletType_Application || appletGetAppletType() == AppletType_SystemApplication) {
+        g_exit_locked = R_SUCCEEDED(appletLockExit());
     }
     romfsInit();
     if (__nxlink_host.s_addr != 0 && R_SUCCEEDED(socketInitializeDefault())) {
@@ -680,6 +688,7 @@ extern "C" void userAppExit(void) {
     romfsExit();
     // libnx's Exit path never returns to the loader, which would have committed the virtual SD / device save: do it here
     if (g_as_title) fsdevCommitDevice("sdmc");
+    if (g_exit_locked) appletUnlockExit();
 }
 
 extern "C" int SDL_GetSystemRAM(void) {
