@@ -2192,6 +2192,15 @@ void SceneRenderer::RecordLighting(VkCommandBuffer cmd, const ViewSetup& view) {
         static const bool tile_cull = std::getenv("PT_LIGHT_TILES") != nullptr && std::atoi(std::getenv("PT_LIGHT_TILES")) != 0;  // opt-in: only ~3% in the heavy hallway
         VkPipeline full_pipeline = light_all_half_;
         VkPipeline lean_pipeline = light_all_half_lean_;
+        static const bool cull_lights = std::getenv("PT_LIGHT_CULL") == nullptr || std::atoi(std::getenv("PT_LIGHT_CULL")) != 0;
+        const bool by_subgroup = toggles.light_subgroup && cull_lights && light_all_half_sg_ && light_all_half_lean_sg_;
+        if (by_subgroup) {
+            full_pipeline = light_all_half_sg_;
+            lean_pipeline = light_all_half_lean_sg_;
+        }
+        if (view.index == main_view_.index) {
+            stats_.light_subgroup = by_subgroup;
+        }
         if (light_variant > 0 && light_variant <= static_cast<int>(light_half_variants_.size()) && light_half_variants_[light_variant - 1].first &&
             light_half_variants_[light_variant - 1].second) {
             full_pipeline = light_half_variants_[light_variant - 1].first;

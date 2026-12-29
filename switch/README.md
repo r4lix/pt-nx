@@ -123,6 +123,13 @@ behind occluders, G-buffer 5.3 -> 4.7 ms, scene 28.6 -> 27.95 ms; facing the wal
 ms, scene 27.65 -> 26.7 ms. Screenshots with and without differ only by the usual frame-to-frame noise. The log prints the counts every 10 s
 ("models:").
 
+**Lights per subgroup** (1.0.3). The half-resolution light pass ran every listed light at every pixel up to the test that turns most of them
+away. As for the probes, a subgroup of 32 pixels now spans a world box, its lanes test the lights against that box side by side, and it walks
+only those that can reach it (`light_all_half_sg.frag`, `light_all_half_lean_sg.frag`). The tests are the pixels' own, at the box's most
+favourable point, so no light is lost. Switch Lite, hallway f040 with the camera turning, 896x504, GPU 921 MHz, memory 2000 MHz: lighting
+8.4 -> 6.3 ms, scene GPU time 26.0 -> 24.0 ms. Read back on the console and compared with the shaders without the culling, 3,000 frames on six
+floors: every pixel the same. `PT_LIGHT_CULL=0` for A/B runs.
+
 **Door stutter and post-processing** (Luke Warner). A change of the scene size (the adaptive size, a door scene) no longer waits for the GPU:
 the old targets are kept until the frame still in flight is done. The lens flare target is cleared and read only on frames that draw a
 flare; when no anti-aliasing, depth of field or motion blur runs between the tonemap and the colour LUT, the tonemap pass applies the LUT
@@ -139,7 +146,8 @@ Set them from `romfs:/test_env.txt` inside an experiment .nro (one `NAME=VALUE` 
 `PT_AUTOWALK=<start s>,<walk s>,<-1|1>,<turn s>` makes the game walk itself (for unattended runs), `PT_START_FLOOR=f010` fixes the start,
 `PT_CYCLE=1` switches probes/lights on and off in turns, `PT_SHADER_STATS=<shader list|*>` logs NVK register counts and the compiled
 assembly, `PT_SIZE_CYCLE=512x288,960x540,...` sweeps sizes, `PT_LOCK30=0`, `PT_OVERLAY=1`, `PT_LIGHT_FULL=1`, `PT_PROBE_FULL=1`,
-`PT_VFX_FULL=1`, `PT_GBUFFER_EARLY=0`, `PT_GBUFFER_VARIANTS=0`, `PT_SHARPEN=0`, `PT_SHADOW_CACHE=0`, `PT_PROBE_CULL=0` turn single optimisations off for A/B runs.
+`PT_VFX_FULL=1`, `PT_GBUFFER_EARLY=0`, `PT_GBUFFER_VARIANTS=0`, `PT_SHARPEN=0`, `PT_SHADOW_CACHE=0`, `PT_PROBE_CULL=0`,
+`PT_LIGHT_CULL=0` turn single optimisations off for A/B runs.
 `PT_PIPELINE_CACHE=0` (no pipeline cache), `PT_GBUFFER_ASYNC=0` (G-buffer variants built in the frame), `PT_PROBE_LIST=0` (one box per probe),
 `PT_MODEL_OCCLUSION=0` (models behind occluders drawn too), `PT_POST_LEAN=0` (the flare target cleared and read every frame,
 the colour LUT as its own pass; see Post-processing below) likewise. Clocks for a run: `PT_GPU_MHZ=<n>`

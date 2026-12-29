@@ -144,6 +144,7 @@ struct RenderToggles {
     bool probe_list = true;          // all probes in one full-screen pass (probe_list.frag) instead of one box per probe (PT_PROBE_LIST=0 off)
     bool probe_subgroup = true;      // that pass skips, per subgroup of pixels, the probes that cannot reach them (probe_list_sg.frag)
     bool model_occlusion = true;     // models hidden behind the level's occluders are not drawn in camera views (PT_MODEL_OCCLUSION=0 off)
+    bool light_subgroup = true;      // the half-resolution lights skip, per subgroup of pixels, those that cannot reach them (PT_LIGHT_CULL=0 off)
 };
 
 struct LightBox {
@@ -163,6 +164,7 @@ struct RenderStats {
     uint32_t models_occluded = 0;    // ... of them hidden behind a level occluder (not drawn)
     uint32_t triangles_occluded = 0;
     bool probe_subgroup = false;    // ... by probe_list_sg.frag
+    bool light_subgroup = false;    // the half-resolution lights were drawn by light_all_half_sg.frag
     uint32_t shadow_cache_why = 0;  // shadow views drawn this frame (in full or over their saved static depth)
     uint32_t shadow_restored = 0;   // of those, views whose static casters came from the saved copy (only the moving casters drawn)
     bool shadow_cached = false;     // the shadow maps of the previous frame were reused (nothing in them changed)
@@ -546,6 +548,8 @@ private:
     VkPipeline light_all_ = VK_NULL_HANDLE;
     VkPipeline light_all_half_ = VK_NULL_HANDLE;
     VkPipeline light_all_half_lean_ = VK_NULL_HANDLE;  // lights without a shadow or a mask: far fewer registers
+    VkPipeline light_all_half_sg_ = VK_NULL_HANDLE;  // optional: both with the list culled per subgroup (needs fragment subgroup operations)
+    VkPipeline light_all_half_lean_sg_ = VK_NULL_HANDLE;
     std::vector<std::pair<VkPipeline, VkPipeline>> light_half_variants_;  // test: (full, lean) per PT_LIGHT_VARIANTS suffix
     VkPipeline light_resolve_ = VK_NULL_HANDLE;
     VkPipeline compose_ = VK_NULL_HANDLE;

@@ -393,6 +393,14 @@ bool SceneRenderer::CreatePipelines() {
         light_all_half_ = CreateGraphicsPipeline(device_, half);
         half.fragment = "light_all_half_lean.frag";
         light_all_half_lean_ = CreateGraphicsPipeline(device_, half);  // optional: the lights then all use the full shader
+        constexpr VkSubgroupFeatureFlags kNeeded =
+            VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        if (light_all_half_ && light_all_half_lean_ && (renderer_->Context().subgroup_fragment_ops & kNeeded) == kNeeded) {
+            half.fragment = "light_all_half_sg.frag";
+            light_all_half_sg_ = CreateGraphicsPipeline(device_, half);
+            half.fragment = "light_all_half_lean_sg.frag";
+            light_all_half_lean_sg_ = CreateGraphicsPipeline(device_, half);
+        }
         // test only: PT_LIGHT_VARIANTS=<suffix>,<suffix>,... also builds light_all_half<suffix>.frag and light_all_half_lean<suffix>.frag (an
         // experiment .nro carries them); light_variant n draws with the n-th pair (an A/B of shader versions within one run)
         if (const char* list = std::getenv("PT_LIGHT_VARIANTS")) {
@@ -592,7 +600,7 @@ void SceneRenderer::DestroyPipelines() {
         }
     }
     light_half_variants_.clear();
-    VkPipeline* all[] = {&gbuffer_, &gbuffer_early_, &decal_, &shadow_pipeline_, &shadow_depth_only_, &probe_, &probe_list_, &probe_list_sg_, &probe_resolve_, &light_, &light_all_, &light_all_half_, &light_all_half_lean_, &light_resolve_, &compose_, &forward_, &forward_emissive_, &luminance_, &bright_,
+    VkPipeline* all[] = {&gbuffer_, &gbuffer_early_, &decal_, &shadow_pipeline_, &shadow_depth_only_, &probe_, &probe_list_, &probe_list_sg_, &probe_resolve_, &light_, &light_all_, &light_all_half_, &light_all_half_lean_, &light_all_half_sg_, &light_all_half_lean_sg_, &light_resolve_, &compose_, &forward_, &forward_emissive_, &luminance_, &bright_,
                          &reflect_colour_, &kawase_, &bloom_add_, &kawase_sum_, &gaussian_, &tonemap_, &fxaa_, &taa_, &smaa_edges_pipe_, &smaa_weights_pipe_, &smaa_blend_pipe_, &dof_ratio_, &dof_down_, &dof_blur_, &dof_blend_,
                          &mb_velocity_, &mb_tile_pipeline_, &mb_bake_pipeline_, &mb_mcguire_, &mb_composite_, &velocity_pipeline_, &fsblur_,
                          &banding_, &screen_fx_, &debug_, &occlusion_, &occlusion_blur_, &reflect_make_, &reflect_blend_, &vfx_composite_, &vfx_composite_half_, &vfx_depth_half_,

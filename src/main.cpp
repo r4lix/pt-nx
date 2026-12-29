@@ -1589,6 +1589,7 @@ void DrawSwitchSection(App& app) {
     ImGui::Checkbox("Probes in one pass", &t.probe_list);
     ImGui::SameLine();
     ImGui::Checkbox("Probe culling per subgroup", &t.probe_subgroup);
+    ImGui::Checkbox("Light culling per subgroup", &t.light_subgroup);
     ImGui::Checkbox("Skip models behind occluders", &t.model_occlusion);
     ImGui::Checkbox("Half-res effects", &t.vfx_half_res);
     {
@@ -5423,8 +5424,8 @@ int RunGame(App& app, pt::Vfs& vfs) {
                     pt::LogInfo("presents: {} images, {} of them generated", app.renderer.presents, app.renderer.generated_presents);
                     pt::LogInfo("light tiles: {:.0f}% of the pixel-light pairs, {} draws | shadow casters: {} draws, {} triangles, cached {} (views redrawn {}, {} over saved static depth)", st.light_tile_work * 100.0f, st.light_tile_draws, st.shadow_draws, st.shadow_triangles, st.shadow_cached, st.shadow_cache_why, st.shadow_restored);
                     pt::LogInfo("moving shadow casters: {}", app.scene.ShadowMoving());
-                    pt::LogInfo("lighting pass: before {:.1f} probes {:.1f} half-res lights {:.1f} resolve and rest {:.1f} ms | probes {}", st.light_ms[0],
-                                st.light_ms[1], st.light_ms[2], st.light_ms[3],
+                    pt::LogInfo("lighting pass: before {:.1f} probes {:.1f} half-res lights {:.1f}{} resolve and rest {:.1f} ms | probes {}", st.light_ms[0],
+                                st.light_ms[1], st.light_ms[2], st.light_subgroup ? " (culled per subgroup)" : "", st.light_ms[3],
                                 st.probes_in_view ? std::format("{} in view, one pass{}", st.probes_in_view, st.probe_subgroup ? " culled per subgroup" : "")
                                                    : std::string("drawn as boxes"));
                     pt::LogInfo("models: {} in view, {} behind occluders not drawn ({} triangles){}", st.models_in_view, st.models_occluded,
