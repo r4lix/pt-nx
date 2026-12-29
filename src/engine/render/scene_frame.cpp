@@ -3073,16 +3073,7 @@ void SceneRenderer::Render(const Camera& camera, const std::vector<DrawItem>& it
         WriteImageDescriptors(bit);
         descriptor_dirty_slots_ &= ~bit;
     }
-    for (auto it = retired_images_.begin(); it != retired_images_.end();) {
-        if (frame_counter_ >= it->first + Renderer::kFramesInFlight + 1) {
-            for (vk::Image& image : it->second) {
-                renderer_->Context().DestroyImage(image);
-            }
-            it = retired_images_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    FreeRetiredImages(false);
     FrameSlot& slot = slots_[renderer_->FrameIndex()];
     textures_->FlushMaterials();
     if (has_last_eye_ && glm::distance(camera.position, last_eye_) > kCameraCutDistance) {

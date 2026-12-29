@@ -325,6 +325,8 @@ private:
     void DestroyPipelines();
     bool CreateDescriptors();
     bool EnsureTargets(VkExtent2D extent, VkExtent2D output, bool upscaling);
+    bool CreateTargets(VkExtent2D extent, VkExtent2D output, bool upscaling);  // the images only (EnsureTargets); false when one cannot be made
+    void FreeRetiredImages(bool all);  // of retired_images_: those no frame in flight can use any more, or all (the GPU is idle)
     // retire: the images go to retired_images_ (destroyed once no frame in flight uses them) instead of being destroyed at once
     void DestroyTargets(std::vector<vk::Image>* retire = nullptr);
     void RecordTargetClears(VkCommandBuffer cmd, VkExtent2D extent);

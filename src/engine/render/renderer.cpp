@@ -436,13 +436,8 @@ bool Renderer::BeginFrame(bool present) {
     if (render_extent_.width > 0 && render_extent_.height > 0 &&
         (scene_color_.extent.width != render_extent_.width || scene_color_.extent.height != render_extent_.height)) {
         const auto resize_start = std::chrono::steady_clock::now();
-        if (!scene_color_.image || frame_generation) {
-            vkDeviceWaitIdle(ctx_.device);
-            DestroyTargets();
-            if (!CreateTargets(render_extent_.width, render_extent_.height)) {
-                return false;
-            }
-        } else {
+        bool made = false;
+        if (scene_color_.image && !frame_generation) {
             // A new render size (dynamic resolution) without waiting for the GPU: the old images stay alive for the frame still in flight,
             // and only this slot's sets are written now (the other slot's are written when its fence has been waited for)
             for (vk::Image* image : {&scene_color_, &final_, &output_}) {
@@ -453,10 +448,17 @@ bool Renderer::BeginFrame(bool present) {
             }
             const uint32_t all = (1u << kFramesInFlight) - 1u;
             composite_dirty_slots_ = all;
+            made = CreateTargets(render_extent_.width, render_extent_.height);
+            composite_dirty_slots_ = made ? all & ~(1u << frame_index_) : 0u;
+        }
+        if (!made) {
+            // the first creation, frame generation, or no room for the old and the new images at once: the old ones go first
+            vkDeviceWaitIdle(ctx_.device);
+            DestroyTargets();
             if (!CreateTargets(render_extent_.width, render_extent_.height)) {
+                DestroyTargets();  // nothing half made: the next frame starts over
                 return false;
             }
-            composite_dirty_slots_ = all & ~(1u << frame_index_);
         }
         LogInfo("renderer: render size {}x{} ({:.1f} ms)", render_extent_.width, render_extent_.height,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - resize_start).count());
@@ -598,8 +600,11 @@ void Renderer::EndFrame(bool draw_ui) {
     const VkExtent2D window_extent = presenting_ ? ctx_.swapchain.extent : extent;
     const bool fitted = window_extent.width != extent.width || window_extent.height != extent.height;
 #ifdef PT_SWITCH
-    // the scene renders at a reduced size on the console: the game's own UI is drawn after the scaling, at the window's size, so it stays sharp
-    const bool ui_on_window = fitted && overlay && !hud && !xr && (target_image != VK_NULL_HANDLE || late);
+    // the scene renders at a reduced size on the console: the game's own UI is drawn after the scaling, at the window's size, so it stays sharp.
+    // With frame generation also when the scene has the window's size (1280x720 in handheld mode): the generator takes the scene without the UI,
+    // which is then drawn over both images
+    const bool ui_on_window = (fitted || (frame_generation && presenting_ && overlay_repeat)) && overlay && !hud && !xr &&
+                              (target_image != VK_NULL_HANDLE || late);
 #else
     const bool ui_on_window = false;
 #endif
@@ -752,7 +757,7 @@ void Renderer::EndFrame(bool draw_ui) {
             Composite(cmd, first_set, 1.0f, shown,
                       {static_cast<int32_t>((window_extent.width - shown.width) / 2), static_cast<int32_t>((window_extent.height - shown.height) / 2)});
         } else {
-            Composite(cmd, final_set_, 1.0f, extent);
+            Composite(cmd, first_set, 1.0f, extent);
         }
         if (ui_on_window) {
             overlay(cmd, target_view, window_extent);
@@ -762,7 +767,7 @@ void Renderer::EndFrame(bool draw_ui) {
         }
         vkCmdEndRendering(cmd);
     }
-    if (presenting_ && output_.image && !fitted) {
+    if (presenting_ && output_.image && !fitted && !ui_on_window) {
         vk::ImageBarrier(cmd, target_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                          VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -781,6 +786,9 @@ void Renderer::EndFrame(bool draw_ui) {
                          VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0, ctx_.PresentLayout());
         output_ready_ = true;
     } else if (presenting_) {
+        if (ui_on_window) {
+            output_ready_ = false;  // not copied this frame: a screenshot takes the scene from final_ (SaveSceneScreenshot)
+        }
         vk::ImageBarrier(cmd, target_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0,
                          ctx_.PresentLayout());

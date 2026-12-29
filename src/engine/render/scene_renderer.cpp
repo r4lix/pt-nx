@@ -689,12 +689,7 @@ void SceneRenderer::Shutdown() {
     }
     DestroyPipelines();
     DestroyTargets();
-    for (auto& [frame, images] : retired_images_) {
-        for (vk::Image& image : images) {
-            ctx.DestroyImage(image);
-        }
-    }
-    retired_images_.clear();
+    FreeRetiredImages(true);
     ctx.DestroyBuffer(dump_compose_);
     ctx.DestroyBuffer(dump_forward_);
     ctx.DestroyBuffer(dump_scene_);
@@ -766,6 +761,19 @@ void SceneRenderer::DestroyTargets(std::vector<vk::Image>* retire) {
     output_extent_ = {0, 0};
 }
 
+void SceneRenderer::FreeRetiredImages(bool all) {
+    for (auto it = retired_images_.begin(); it != retired_images_.end();) {
+        if (!all && frame_counter_ < it->first + Renderer::kFramesInFlight + 1) {
+            ++it;
+            continue;
+        }
+        for (vk::Image& image : it->second) {
+            renderer_->Context().DestroyImage(image);
+        }
+        it = retired_images_.erase(it);
+    }
+}
+
 bool SceneRenderer::EnsureTargets(VkExtent2D extent, VkExtent2D output, bool upscaling) {
     if (extent.width == 0 || extent.height == 0 || output.width == 0 || output.height == 0) {
         return false;
@@ -780,16 +788,55 @@ bool SceneRenderer::EnsureTargets(VkExtent2D extent, VkExtent2D output, bool ups
     // subsurface pass (the ending) keep the waiting path.
     const auto resize_start = std::chrono::steady_clock::now();
     const bool sss_recent = sss_used_ && frame_counter_ < sss_last_frame_ + Renderer::kFramesInFlight + 2;
-    const bool no_wait = extent_.width > 0 && !upscaling && !targets_upscaled_ && !sss_recent && !renderer_->frame_generation &&
-                         renderer_->Cmd() != VK_NULL_HANDLE;
+    bool no_wait = extent_.width > 0 && !upscaling && !targets_upscaled_ && !sss_recent && !renderer_->frame_generation &&
+                   renderer_->Cmd() != VK_NULL_HANDLE;
+    bool ok = false;
     if (no_wait) {
         retired_images_.emplace_back(frame_counter_, std::vector<vk::Image>{});
         DestroyTargets(&retired_images_.back().second);
-    } else {
+        ok = CreateTargets(extent, output, upscaling);
+        if (!ok) {
+            LogWarn("scene renderer: no room for the old and the new targets at once, waiting for the GPU to give the old ones back first");
+            no_wait = false;
+        }
+    }
+    if (!ok) {
         vkDeviceWaitIdle(device_);
         DestroyTargets();
+        FreeRetiredImages(true);
+        ok = CreateTargets(extent, output, upscaling);
     }
     mirror_stale_.valid = false;
+    sss_stale_ = no_wait && sss_ready_;
+    ok = ok && (!sss_ready_ || no_wait || sss_.CreateTargets(extent));
+    if (!ok) {
+        LogError("scene renderer: cannot create render targets {}x{}", extent.width, extent.height);
+        return false;
+    }
+    if (no_wait) {
+        RecordTargetClears(renderer_->Cmd(), extent);
+    } else {
+        renderer_->Context().Submit([&](VkCommandBuffer cmd) { RecordTargetClears(cmd, extent); });
+    }
+    extent_ = extent;
+    output_extent_ = output;
+    targets_upscaled_ = upscaling;
+    history_valid_ = false;
+    if (no_wait) {
+        const uint32_t current = 1u << renderer_->FrameIndex();
+        WriteImageDescriptors(current);
+        descriptor_dirty_slots_ = ((1u << Renderer::kFramesInFlight) - 1u) & ~current;
+    } else {
+        WriteImageDescriptors();
+        descriptor_dirty_slots_ = 0;
+    }
+    LogInfo("scene renderer: targets {}x{} in {:.1f} ms{}", extent.width, extent.height,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - resize_start).count(),
+            no_wait ? " (no GPU wait)" : "");
+    return true;
+}
+
+bool SceneRenderer::CreateTargets(VkExtent2D extent, VkExtent2D output, bool upscaling) {
     const VkImageUsageFlags color = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     const VkImageUsageFlags dumped = color | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     const uint32_t bloom_width = std::max(1u, static_cast<uint32_t>(std::lround(270.0 * output.width / std::max(output.height, 1u))));
@@ -841,34 +888,7 @@ bool SceneRenderer::EnsureTargets(VkExtent2D extent, VkExtent2D output, bool ups
                  CreateTarget(reflect_layer_, kHdrFormat, extent, color, c) && CreateTarget(reflect_offset_, kHdrFormat, extent, color, c) &&
                  CreateTarget(reflect_history_[0], kHdrFormat, extent, color, c) &&
                  CreateTarget(reflect_history_[1], kHdrFormat, extent, color, c)));
-    ok = ok && (!rt_ || CreateTarget(refmap_color_, kRefMapFormat, extent, color, c));
-    sss_stale_ = no_wait && sss_ready_;
-    ok = ok && (!sss_ready_ || no_wait || sss_.CreateTargets(extent));
-    if (!ok) {
-        LogError("scene renderer: cannot create render targets {}x{}", extent.width, extent.height);
-        return false;
-    }
-    if (no_wait) {
-        RecordTargetClears(renderer_->Cmd(), extent);
-    } else {
-        renderer_->Context().Submit([&](VkCommandBuffer cmd) { RecordTargetClears(cmd, extent); });
-    }
-    extent_ = extent;
-    output_extent_ = output;
-    targets_upscaled_ = upscaling;
-    history_valid_ = false;
-    if (no_wait) {
-        const uint32_t current = 1u << renderer_->FrameIndex();
-        WriteImageDescriptors(current);
-        descriptor_dirty_slots_ = ((1u << Renderer::kFramesInFlight) - 1u) & ~current;
-    } else {
-        WriteImageDescriptors();
-        descriptor_dirty_slots_ = 0;
-    }
-    LogInfo("scene renderer: targets {}x{} in {:.1f} ms{}", extent.width, extent.height,
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - resize_start).count(),
-            no_wait ? " (no GPU wait)" : "");
-    return true;
+    return ok && (!rt_ || CreateTarget(refmap_color_, kRefMapFormat, extent, color, c));
 }
 
 void SceneRenderer::RecordTargetClears(VkCommandBuffer cmd, VkExtent2D extent) {

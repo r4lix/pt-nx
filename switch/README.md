@@ -50,15 +50,17 @@ debug", has:
 * **Lock 30 fps**: every frame stays on screen two VBlanks (a steady 30 fps). Off, the resolution controller aims for 60 fps;
 * **Dynamic resolution** and the scene GPU budget (locked mode): the scene render size follows the measured GPU time; or pick a fixed size.
   With the 30 fps lock it goes no lower than `min_size` in switch.ini (default 896x504: below it the picture turns blocky; past the
-  floor and the clock ceiling the frame rate gives way instead). Greyed while frame generation is on: it is built for one size, and every
-  size step reopened its context, an 80-100 ms frame every few seconds;
+  floor and the clock ceiling the frame rate gives way instead); a smaller size, saved by an older version or reached with the lock off, is
+  lifted to it at once. Greyed while frame generation is on: it is built for one size, and every size step reopened its context, an
+  80-100 ms frame every few seconds. Turning frame generation on from the adaptive size sets the scene to `min_size`; any other size can be
+  picked then;
 * GPU clock request (System / Automatic / a fixed rate). **Automatic** raises the clock only while frames miss the budget (straight to the
   rate predicted to fit, up to `max_mhz`, default 921 MHz) and lowers it again after a few seconds of headroom, at most one change every ~1.5 s. It never goes
   below the clock the system or the clock manager gives, and reads the clock back every half second: when that setting changes while playing
   (switched off in the overlay, say), Automatic follows it and takes over from there. While it holds the GPU above that floor it keeps the
-  memory at up to 2000 MHz (the highest rate the console lists up to 2000: 1600 without a memory overclock); back at the floor it hands
-  both back. **Automatic also runs the CPU clock** the same way, from the game
-  thread's share of each frame (the frame interval minus its waits for the GPU and the display): over 80% of the frame, or a frame over
+  memory at `mem_max_mhz` at least (the **Automatic memory ceiling**, default 1600 MHz, the console's own docked rate, which every console
+  runs; more only with a memory overclock that holds on the console); back at the floor it hands both back.
+  **Automatic also runs the CPU clock** the same way, from the game thread's share of each frame (the frame interval minus its waits for the GPU and the display): over 80% of the frame, or a frame over
   three frame times (a stage load, pipeline builds, which go straight to the ceiling), raises it; 3 s with room steps it down. Its ceiling
   is `cpu_max_mhz` (default 1887 MHz; above 1785 MHz, the console's own boost rate, it needs a clock manager). Switch Lite, hallway, 1024x576 with frame
   generation, everything at stock to begin with: GPU 1152, memory 1600, CPU 1122 MHz in play (the game thread's ~16 ms a frame barely
@@ -78,12 +80,12 @@ debug", has:
   gets 60 images a second from a 30 fps game. It needs **your own copy of `Lossless.dll`** (from the Lossless Scaling application) at
   `sdmc:/switch/pt/lsfg/Lossless.dll`: its frame-generation shaders are read from it at run time and nothing of it is shipped here. The generator
   (`third_party/lsfg-vk`, GPL-3.0-or-later, as used by NetherSX2_nx) costs about 3 ms a frame at 960x540 with the default motion flow of 2.0, keeps
-  the 30 fps lock and a fixed scene size, adds one VBlank of delay and can smear fast motion. The first start with it builds its pipelines (several
-  seconds), later starts take a fraction of a second. Off by default; **Motion flow** (higher = cheaper, coarser) applies at the next start.
+  the 30 fps lock and a fixed scene size (up to the screen's own 1280x720), adds one VBlank of delay and can smear fast motion. The first
+  start with it builds its pipelines (several seconds), later starts take a fraction of a second. Off by default; **Motion flow** (higher = cheaper, coarser) applies at the next start.
 * **Fidelity preset**: the game's Original (PS4) graphics preset with full-resolution lights, probes and effects, no sharpening, full-size textures
   and a 1280x720 scene, without the 30 fps lock (about 10-15 fps in the busiest rooms); the same button returns to the performance preset.
 * **Save Switch settings** writes `sdmc:/switch/pt/switch.ini` (`lock30`, `size`, `budget_ms`, `dynamic`, `overlay`, `effects`, `gpu_mhz`,
-  `max_mhz`, `auto`, `frame_gen`, `lsfg_flow`, `fidelity`, `min_size`).
+  `max_mhz`, `cpu_max_mhz`, `mem_max_mhz`, `auto`, `frame_gen`, `lsfg_flow`, `fidelity`, `min_size`, `aa`, `shadow_tile`).
 
 ## Performance
 
@@ -101,7 +103,8 @@ shadows 1.2-1.7 ms; the log prints the lighting split every 10 s ("lighting pass
 GPU shares the console's memory, and handheld mode runs it at 1331 MHz. At 1152 MHz GPU the same view took 30.5 ms of scene GPU time at
 1331 MHz memory and 28.0 ms at 1600 MHz (the docked rate); the overclocked memory of a Horizon OC setup took it to about 24 ms. Raise the
 memory together with the GPU in the clock manager; the game's Automatic clock keeps it at 1600 MHz or more while it raises the GPU (never
-lowering a higher setting). The half-resolution light shader works in world space since 2026-11-01 (no per-light matrix transforms): 6.4 -> 5.5 ms.
+lowering a higher setting), and goes higher with the **Automatic memory ceiling**. With 1.0.3, 896x504 and the GPU at 921 MHz, the hallway took
+23.1 ms at 1600 MHz and 21.4 ms at 2000 MHz. The half-resolution light shader works in world space since 2026-11-01 (no per-light matrix transforms): 6.4 -> 5.5 ms.
 
 The probes (baked spherical-harmonic light in boxes, 63 in the hallway, 51-64 of them in view) were drawn as one box each, and every pixel a
 box covered fetched depth and normal and evaluated the probe four times (the bilinear 16x16 sphere map of the original). Since 2026-11-01 one
@@ -142,7 +145,7 @@ assembly, `PT_SIZE_CYCLE=512x288,960x540,...` sweeps sizes, `PT_LOCK30=0`, `PT_O
 the colour LUT as its own pass; see Post-processing below) likewise. Clocks for a run: `PT_GPU_MHZ=<n>`
 (a fixed GPU clock), `PT_MEM_MHZ=<n>` (memory), `PT_AUTO_CLOCK=1`, `PT_GPU_MAX_MHZ=<n>`, `PT_CLOCK_OUTSIDE=<MHz>,<s>` (a GPU clock set at
 start as if by the clock manager, handed back at `<s>`: Automatic has to notice and take over), `PT_CPU_OUTSIDE=<MHz>` (a CPU clock set at
-start the same way: Automatic's CPU floor), `PT_CPU_MAX_MHZ=<n>`; sweeps that log the GPU time per step (12 s each from
+start the same way: Automatic's CPU floor), `PT_CPU_MAX_MHZ=<n>`, `PT_MEM_MAX_MHZ=<n>`; sweeps that log the GPU time per step (12 s each from
 `<start s>` of log time on): `PT_MEM_CYCLE=<start s>,<MHz>,...` (memory clocks, 0 = the one at start, put back afterwards) and
 `PT_LIGHT_CYCLE=<start s>,<variant>,...` with `PT_LIGHT_VARIANTS=<suffix>,...` (extra `light_all_half<suffix>.frag` /
 `light_all_half_lean<suffix>.frag` builds carried in the test .nro; a `b` after a variant draws the probes as boxes, a `p` as the one-pass list

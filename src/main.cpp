@@ -115,6 +115,8 @@ struct SwitchClockConfig {
     unsigned gpu_mhz = 0;
     unsigned max_mhz = 921;   // the automatic clock's GPU ceiling (an OLED with a clock manager holds it in handheld play; clamped to what it allows)
     unsigned cpu_max_mhz = 1887;  // the automatic clock's CPU ceiling (above 1785, the console's own boost rate, a clock manager is needed)
+    unsigned mem_max_mhz = 1600;  // the automatic clock's memory ceiling: 1600, the console's own docked rate, runs on every console. More needs a memory
+                                  // overclock that holds: not every console's does, so it is the player's choice (the Minus menu, switch.ini)
     bool automatic = true;    // new players get the automatic clock; switch.ini keeps their choice afterwards
     unsigned applied_mhz = 0;  // the clock we last set: held (re-applied when the system changes it)
     unsigned pinned_w = 0;     // --render-size=WxH: a fixed scene render size (no adaptation), for comparable measurements
@@ -123,25 +125,39 @@ struct SwitchClockConfig {
 SwitchClockConfig g_clock_config;
 
 // Automatic clock: the GPU shares the console's memory, and handheld mode runs it at 1331 MHz. While the automatic clock holds the GPU above
-// its floor it keeps the memory at kAutoMemMhz at least: the highest rate the console lists up to 2000 MHz (1600, its own docked rate, on a
-// console without a memory overclock), asked whenever the memory is found below that (also after the clock manager's own setting dropped
-// it), never lowered (a higher rate set in the clock manager stays). On a Switch Lite in the hallway at 1152 MHz, 1331 -> 1600: 30.5 -> 28.0
-// ms of GPU time. Handed back when the automatic clock returns to its floor, at exit, or when "System" is picked.
-constexpr unsigned kAutoMemMhz = 2000;
+// its floor it keeps the memory at mem_max_mhz at least (the highest rate the console lists up to it), asked whenever the memory is found
+// below that (also after the clock manager's own setting dropped it), never lowered (a higher rate set in the clock manager stays). On a
+// Switch Lite in the hallway at 1152 MHz, 1331 -> 1600: 30.5 -> 28.0 ms of GPU time. Handed back when the automatic clock returns to its
+// floor, at exit, or when "System" is picked.
 void BoostMemoryForAutoClock() {
     static std::chrono::steady_clock::time_point last{};
     const auto now_tp = std::chrono::steady_clock::now();
     if (last != std::chrono::steady_clock::time_point{} && now_tp - last < std::chrono::seconds(5)) return;  // one request in 5 s at most
+    const unsigned ceiling = g_clock_config.mem_max_mhz;
     const unsigned now = pt_switch_mem_hz() / 1000000u;
-    static unsigned highest = 0;  // once a request got nothing higher: the console's top rate, not asked for again
-    if (now == 0 || now >= kAutoMemMhz || (highest && now >= highest)) return;
+    static unsigned highest = 0, highest_for = 0;  // once a request got nothing higher: the top rate under this ceiling, not asked for again
+    if (highest_for != ceiling) {
+        highest = 0;
+        highest_for = ceiling;
+    }
+    if (now == 0 || now >= ceiling || (highest && now >= highest)) return;
     last = now_tp;
-    const unsigned got = pt_switch_set_mem_mhz(kAutoMemMhz);
+    const unsigned got = pt_switch_set_mem_mhz(ceiling);
     if (got <= now) {
         highest = now;
         return;
     }
     pt::LogInfo("clocks: memory {} -> {} MHz with the automatic GPU clock", now, got);
+}
+
+// The player moved the memory ceiling: a request made under the old one is taken back, so a lower ceiling counts at once. With a clock manager
+// its own setting shows again; the automatic clock then asks up to the new ceiling, as it does after any drop.
+void MemoryCeilingChanged() {
+    if (pt_switch_has_clock_manager()) {
+        pt_switch_release_mem_clock();
+    } else if (pt_switch_mem_hz() / 1000000u > g_clock_config.mem_max_mhz) {
+        pt_switch_set_mem_mhz(g_clock_config.mem_max_mhz);
+    }
 }
 
 // Switch graphics options: the ImGui menu (Minus) edits them, the adaptive load logic in RunGame follows them, switch.ini keeps them
@@ -163,6 +179,14 @@ struct SwitchGfx {
     int min_level = 5;         // with the 30 fps lock the dynamic size goes no lower than this (5 = 896x504: below it the picture turns blocky); switch.ini min_size
 };
 SwitchGfx g_switch_gfx;
+
+// What the 30 fps lock and the adaptive size go back to when frame generation, which needs the lock and a fixed size, is turned off: their values
+// from before it was turned on, or those of a preset picked since. After a restart with it on: the defaults (the fidelity preset's with that on).
+struct BeforeFrameGen {
+    bool lock30 = SwitchGfx{}.lock30;
+    bool dynamic = SwitchGfx{}.dynamic;
+};
+BeforeFrameGen g_before_frame_gen;
 struct FrameAcc {
     unsigned frames = 0;
     float interval = 0.0f, interval_max = 0.0f, fence = 0.0f, acquire = 0.0f, present = 0.0f, gpu = 0.0f, gpu_max = 0.0f;
@@ -1292,6 +1316,7 @@ void SaveSwitchConfig() {
     out << "gpu_mhz=" << (g_clock_config.automatic ? 0u : g_clock_config.gpu_mhz) << "\n";
     out << "max_mhz=" << g_clock_config.max_mhz << "\n";
     out << "cpu_max_mhz=" << g_clock_config.cpu_max_mhz << "\n";
+    out << "mem_max_mhz=" << g_clock_config.mem_max_mhz << "\n";
     out << "auto=" << (g_clock_config.automatic ? 1 : 0) << "\n";
 }
 
@@ -1318,9 +1343,13 @@ void ApplyFidelity(App& app, bool on) {
     t.vfx_half_res = !on;
     app.renderer.sharpen = on ? 0.0f : -1.0f;
     pt::SetMaxTextureSide(on ? 0u : 1024u);
-    g_switch_gfx.dynamic = !on;
-    g_switch_gfx.lock30 = !on;
-    g_switch_gfx.level = on ? 0 : 4;
+    // while frame generation is on, the lock and the fixed size it needs stay, and the performance preset gets its size (see ApplyFrameGen); the
+    // preset's own values wait until it is turned off
+    const bool frame_gen = g_switch_gfx.frame_gen;
+    g_before_frame_gen = {.lock30 = !on, .dynamic = !on};
+    g_switch_gfx.dynamic = !on && !frame_gen;
+    g_switch_gfx.lock30 = !on || frame_gen;
+    g_switch_gfx.level = on ? 0 : (frame_gen ? g_switch_gfx.min_level : SwitchGfx{}.level);
     pt::ApplyGraphicsPreset(app.settings, on ? pt::GraphicsPreset::Original : pt::GraphicsPreset::Low, false);
     ApplyGraphicsSettings(app);
     if (!app.settings_path.empty()) pt::SaveAppSettings(app.settings_path, app.settings);
@@ -1329,13 +1358,13 @@ void ApplyFidelity(App& app, bool on) {
 
 // Frame generation: each rendered frame is shown after one generated between it and the previous (two images, one VBlank each). It needs the 30 fps
 // pacing and a fixed scene size (the generator is built for one size), so the lock goes on and the adaptive size off. Turning it off puts both
-// back as they were before it (after a restart with it on, to the defaults: the lock's default, the adaptive size on).
+// back (see BeforeFrameGen).
 void ApplyFrameGen(App& app, bool on) {
-    static bool lock30_before = SwitchGfx{}.lock30;
-    static bool dynamic_before = true;
     if (on && !g_switch_gfx.frame_gen) {
-        lock30_before = g_switch_gfx.lock30;
-        dynamic_before = g_switch_gfx.dynamic;
+        g_before_frame_gen = {.lock30 = g_switch_gfx.lock30, .dynamic = g_switch_gfx.dynamic};
+        // The adaptive size is wherever this room took it: up to 1280x720 in a quiet one, too much for the hallway, and now it cannot come down any
+        // more. So the fixed size is the smallest the adaptive one goes to. A size picked by hand stays, and can be picked afterwards.
+        if (g_switch_gfx.dynamic) g_switch_gfx.level = g_switch_gfx.min_level;
     }
     const bool was_on = g_switch_gfx.frame_gen;
     g_switch_gfx.frame_gen = on;
@@ -1345,10 +1374,11 @@ void ApplyFrameGen(App& app, bool on) {
         g_switch_gfx.lock30 = true;
         g_switch_gfx.dynamic = false;
     } else if (was_on) {
-        g_switch_gfx.lock30 = lock30_before;
-        g_switch_gfx.dynamic = dynamic_before;
+        g_switch_gfx.lock30 = g_before_frame_gen.lock30;
+        g_switch_gfx.dynamic = g_before_frame_gen.dynamic;
     }
-    pt::LogInfo("switch: frame generation {}, lock30 {}, dynamic {}", on ? "on" : "off", g_switch_gfx.lock30, g_switch_gfx.dynamic);
+    pt::LogInfo("switch: frame generation {}, lock30 {}, dynamic {}, size {}x{}", on ? "on" : "off", g_switch_gfx.lock30, g_switch_gfx.dynamic,
+                kSwitchSizes[g_switch_gfx.level].width, kSwitchSizes[g_switch_gfx.level].height);
     SaveSwitchConfig();
 }
 
@@ -1392,7 +1422,8 @@ void DrawSwitchSection(App& app) {
         for (int i = 0; i < kSwitchLevels; ++i) {
             char label[48];
             std::snprintf(label, sizeof(label), "%ux%u%s", kSwitchSizes[i].width, kSwitchSizes[i].height, i == 0 ? "  (screen, handheld)" : "");
-            if (ImGui::Selectable(label, i == g_switch_gfx.level)) g_switch_gfx.level = i;
+            const bool under_floor = g_switch_gfx.dynamic && g_switch_gfx.lock30 && i > g_switch_gfx.min_level;  // the adaptive size does not go there
+            if (ImGui::Selectable(label, i == g_switch_gfx.level, under_floor ? ImGuiSelectableFlags_Disabled : 0)) g_switch_gfx.level = i;
         }
         ImGui::EndCombo();
     }
@@ -1494,6 +1525,19 @@ void DrawSwitchSection(App& app) {
                 if (ImGui::SliderInt("Automatic CPU ceiling (MHz)", &cpu_ceiling, static_cast<int>(cpu_rates[0]),
                                      static_cast<int>(cpu_rates[cpu_count - 1]))) {
                     g_clock_config.cpu_max_mhz = static_cast<unsigned>(cpu_ceiling);
+                }
+            }
+            static unsigned mem_rates[40];
+            static const unsigned mem_count = pt_switch_mem_rates(mem_rates, 40);
+            if (mem_count > 0) {
+                int mem_ceiling = static_cast<int>(g_clock_config.mem_max_mhz);
+                if (ImGui::SliderInt("Automatic memory ceiling (MHz)", &mem_ceiling, 1331, static_cast<int>(std::max(mem_rates[mem_count - 1], 1600u)))) {
+                    g_clock_config.mem_max_mhz = static_cast<unsigned>(mem_ceiling);
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) MemoryCeilingChanged();
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("1600 MHz is the console's own docked rate and runs on every console. More makes the frames cheaper,\n"
+                                      "but only a memory overclock that holds on this console can give it: go back to 1600 if anything crashes.");
                 }
             }
         }
@@ -4833,7 +4877,7 @@ int RunGame(App& app, pt::Vfs& vfs) {
                 // our 384 MHz held), the automatic clock follows it, and since no request of ours holds it, the clock found is also the new
                 // floor. (Switch Lite, Horizon OC: the overlay's 1152 MHz was dropped to 307 MHz a few seconds in, and the automatic clock,
                 // still counting on 1152, its ceiling, never raised it.) When a request of ours did not hold, raises wait 30 s, so a clock
-                // capped elsewhere is not asked for again and again. Above the floor the memory is kept at kAutoMemMhz at least
+                // capped elsewhere is not asked for again and again. Above the floor the memory is kept at mem_max_mhz at least
                 // (BoostMemoryForAutoClock).
                 static std::chrono::steady_clock::time_point last_request{}, raise_blocked_until{}, last_read{};
                 static int other_rate = -1, other_reads = 0;
@@ -5158,6 +5202,9 @@ int RunGame(App& app, pt::Vfs& vfs) {
                     g_switch_gfx.level = levels[current];
                 }
                 g_switch_gfx.level = std::clamp(g_switch_gfx.level, 0, kSwitchLevels - 1);
+                // the floor of the locked adaptive size counts for the size it starts from too: one saved by an older version, or reached while the lock
+                // was off. (Climbing back took 3.4 s a step, 25 s from 640x360, with the GPU idle half of each frame.)
+                if (!pinned && g_switch_gfx.dynamic && g_switch_gfx.lock30) g_switch_gfx.level = std::min(g_switch_gfx.level, g_switch_gfx.min_level);
                 if (!pinned && applied_level != g_switch_gfx.level) {
                     app.renderer.SetRenderExtent(kSwitchSizes[g_switch_gfx.level]);
                     pt::LogInfo("switch: scene render size {}x{}", kSwitchSizes[g_switch_gfx.level].width, kSwitchSizes[g_switch_gfx.level].height);
@@ -5261,7 +5308,7 @@ int RunGame(App& app, pt::Vfs& vfs) {
                     auto predict = [&](double cost, int from, int to) { return fixed + std::max(0.0, cost - fixed) * pixels(to) / pixels(from); };
                     const int level = g_switch_gfx.level;
                     // with the 30 fps lock: no lower than min_size (the GPU clock rises first; past both the frame rate gives way, not the picture)
-                    const int lowest_level = g_switch_gfx.lock30 ? std::max(g_switch_gfx.min_level, level) + 1 : kSwitchLevels;
+                    const int lowest_level = g_switch_gfx.lock30 ? g_switch_gfx.min_level + 1 : kSwitchLevels;
                     int target = level;
                     int clock_target = clock_index;
                     bool slow = false;
@@ -5615,6 +5662,7 @@ void ReadSwitchClockConfig(int& argc, char** argv) {
             std::fprintf(stderr, "switch: test setting %s\n", line.c_str());
         }
     }
+    bool has_min_size = false;  // switch.ini is from 1.0.3 or later
     for (const char* path : {"sdmc:/switch/pt/switch.ini", "sdmc:/switch/pt/clocks.ini"}) {
         std::ifstream in(path);
         std::string line;
@@ -5626,6 +5674,7 @@ void ReadSwitchClockConfig(int& argc, char** argv) {
             if (key == "gpu_mhz") g_clock_config.gpu_mhz = value;
             else if (key == "max_mhz") g_clock_config.max_mhz = value;
             else if (key == "cpu_max_mhz") g_clock_config.cpu_max_mhz = value;
+            else if (key == "mem_max_mhz") g_clock_config.mem_max_mhz = value;
             else if (key == "auto") g_clock_config.automatic = value != 0;
             else if (key == "dynamic") g_switch_gfx.dynamic = value != 0;
             else if (key == "effects") pt::game::VfxScene::runtime_disabled = value == 0;
@@ -5644,14 +5693,22 @@ void ReadSwitchClockConfig(int& argc, char** argv) {
                     if (kSwitchSizes[i].width == width) g_switch_gfx.level = i;
                 }
             } else if (key == "min_size") {
+                has_min_size = true;
                 for (int i = 0; i < kSwitchLevels; ++i) {
                     if (kSwitchSizes[i].width == value) g_switch_gfx.min_level = i;
                 }
             } else if (key == "budget_ms") g_switch_gfx.target_ms = std::clamp(std::strtof(line.c_str() + eq + 1, nullptr), 12.0f, 33.0f);
         }
     }
+    if (g_switch_gfx.fidelity) g_before_frame_gen = {.lock30 = false, .dynamic = false};
+    if (g_switch_gfx.frame_gen) {
+        // A fixed size with frame generation (see ApplyFrameGen). 1.0.2 saved whatever size the adaptive one had reached when frame generation was
+        // turned on, and let the adaptive size be ticked again next to it: no larger than the floor then.
+        if (!g_switch_gfx.fidelity && g_switch_gfx.dynamic) g_switch_gfx.level = g_switch_gfx.min_level;
+        else if (!g_switch_gfx.fidelity && !has_min_size) g_switch_gfx.level = std::max(g_switch_gfx.level, g_switch_gfx.min_level);
+        g_switch_gfx.dynamic = false;
+    }
     // test settings that win over a saved switch.ini (experiment .nro files): PT_BUDGET_MS=<ms>, PT_DYNAMIC=1 (dynamic size on, LSFG off)
-    if (g_switch_gfx.frame_gen) g_switch_gfx.dynamic = false;  // a fixed size with frame generation (see the Minus menu)
     if (const char* v = std::getenv("PT_BUDGET_MS")) g_switch_gfx.target_ms = std::clamp(std::strtof(v, nullptr), 12.0f, 33.0f);
     if (const char* v = std::getenv("PT_AA")) g_switch_gfx.aa = std::clamp(std::atoi(v), 0, 3);  // test override of switch.ini (0 off, 1 FXAA, 2 SMAA, 3 TAA)
     if (const char* v = std::getenv("PT_TAA"); v && std::atoi(v) != 0) g_switch_gfx.aa = 3;
@@ -5669,6 +5726,7 @@ void ReadSwitchClockConfig(int& argc, char** argv) {
     }
     if (const char* v = std::getenv("PT_GPU_MAX_MHZ")) g_clock_config.max_mhz = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
     if (const char* v = std::getenv("PT_CPU_MAX_MHZ")) g_clock_config.cpu_max_mhz = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
+    if (const char* v = std::getenv("PT_MEM_MAX_MHZ")) g_clock_config.mem_max_mhz = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
     if (const char* v = std::getenv("PT_GPU_MHZ")) {  // test only: a fixed GPU clock, no automatic clock
         g_clock_config.gpu_mhz = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
         g_clock_config.automatic = false;
