@@ -145,6 +145,7 @@ struct RenderToggles {
     bool probe_subgroup = true;      // that pass skips, per subgroup of pixels, the probes that cannot reach them (probe_list_sg.frag)
     bool model_occlusion = true;     // models hidden behind the level's occluders are not drawn in camera views (PT_MODEL_OCCLUSION=0 off)
     bool light_subgroup = true;      // the half-resolution lights skip, per subgroup of pixels, those that cannot reach them (PT_LIGHT_CULL=0 off)
+    bool shadow_partial = true;      // shadow maps: lights keep their tiles, only what moving casters touched is put back (PT_SHADOW_PARTIAL=0 off)
 };
 
 struct LightBox {
@@ -241,6 +242,7 @@ public:
     static constexpr VkFormat kPostTargetFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
     static constexpr uint32_t kShadowTile = 2048;
     static constexpr uint32_t kShadowAtlasSize = 8192;
+    static constexpr uint32_t kShadowTiles = kShadowAtlasSize / kShadowTile;  // the atlas is kShadowTiles x kShadowTiles tiles, at every tile size
     std::function<void(const SceneVfxContext&)> vfx_forward;
     std::function<void(const SceneFilterContext&)> vfx_filter;
     // whether vfx_filter draws anything for these layers this frame (1: flare, 2: screen); unset: assumed to
@@ -290,11 +292,21 @@ private:
         uint8_t hidden_views = 0;
         uint8_t occluded_views = 0;  // camera views (bits as hidden_views) this frame in which a level occluder hides the draw
         bool character_shadow = false;
+        // moving draws: the box around the drawn vertices, far smaller than center and radius (posed_box false: not known)
+        bool posed_box = false;
+        glm::vec3 posed_lo{0.0f};
+        glm::vec3 posed_hi{0.0f};
     };
 
     struct MotionHistory {
         glm::mat4 transform{1.0f};
         std::vector<glm::mat4> skin;
+    };
+
+    // what a shadowed light asks of the atlas (PlaceShadowTiles)
+    struct TileWish {
+        uint64_t light = 0;  // the light and the view it is for, 0: a light that cannot be told apart from others
+        uint32_t width = 1;  // 2 for a point light (two halves side by side)
     };
 
     struct ShadowView {
@@ -356,6 +368,10 @@ private:
     void RecordOcclusion(VkCommandBuffer cmd, const ViewSetup& view);
     bool EnsureAoTargets();
     bool EnsureShadowTarget();
+    bool PartialShadows() const;  // toggles.shadow_partial, unless PT_SHADOW_PARTIAL=0
+    std::vector<uint32_t> PlaceShadowTiles(const std::vector<TileWish>& wishes);
+    static bool PosedBox(const GpuMesh& mesh, const DrawItem& item, bool posed, glm::vec3& lo, glm::vec3& hi);
+    static bool CasterArea(const ShadowView& sv, const gpu::View& view, const Draw& d, VkRect2D& area);
     void RecordRtAmbientOcclusion(VkCommandBuffer cmd, const ViewSetup& view);
     void RecordLighting(VkCommandBuffer cmd, const ViewSetup& view);
     void RecordLuminance(VkCommandBuffer cmd);
@@ -438,8 +454,19 @@ private:
         bool valid = false;
         uint64_t static_hash = 0;  // the same without the moving casters, as saved in shadow_static_
         bool static_valid = false;
+        uint64_t seen_hash = 0;   // the hash of the last frame that had the tile: a light that is still changing is not worth saving
+        uint64_t atlas_hash = 0;  // whose static casters the atlas tile holds now ...
+        VkRect2D dirty{};         // ... and the part of it moving casters were drawn into since: all a restore has to copy back
     };
     std::vector<ShadowTile> shadow_tiles_;  // RecordShadows: per atlas tile cache
+    // the light that last had each atlas tile (PlaceShadowTiles)
+    struct TileOwner {
+        uint64_t light = 0;     // TileWish::light
+        uint32_t last = 0;      // frame counter + 1, 0: never used
+        uint8_t width = 0;      // tiles the light has side by side ...
+        uint8_t part = 0;       // ... and which of them this is
+    };
+    TileOwner shadow_owners_[kShadowTiles][kShadowTiles];
     std::string shadow_moving_;  // names of the first few moving shadow casters (diagnostic)
     uint32_t shadow_moving_count_ = 0;
     RenderTarget light_half_[2];  // half-resolution diffuse and specular light sums

@@ -21,7 +21,6 @@ namespace {
 
 constexpr uint32_t kShadowAtlasSize = SceneRenderer::kShadowAtlasSize;
 constexpr uint32_t kShadowTile = SceneRenderer::kShadowTile;
-constexpr uint32_t kShadowTiles = kShadowAtlasSize / kShadowTile;
 
 glm::mat4 ReverseZPerspective(float fov_y, float aspect, float near_plane) {
     const float f = 1.0f / std::tan(fov_y * 0.5f);
@@ -452,6 +451,10 @@ void SceneRenderer::PrepareFrame(const Camera& camera, const std::vector<DrawIte
                 }
             }
         }
+        glm::vec3 posed_lo{0.0f};
+        glm::vec3 posed_hi{0.0f};
+        const bool posed_box =
+            previous_model != gpu::kInvalid && PartialShadows() && PosedBox(mesh, item, skin_base != gpu::kInvalid, posed_lo, posed_hi);
         const float scale = std::max({glm::length(glm::vec3(item.transform[0])), glm::length(glm::vec3(item.transform[1])),
                                       glm::length(glm::vec3(item.transform[2]))});
         const glm::vec3 center = glm::vec3(item.transform * glm::vec4(local_center, 1.0f));
@@ -501,6 +504,9 @@ void SceneRenderer::PrepareFrame(const Camera& camera, const std::vector<DrawIte
             d.center = center;
             d.radius = local_radius * scale;
             d.hidden_views = item.hidden_views;
+            d.posed_box = posed_box;
+            d.posed_lo = posed_lo;
+            d.posed_hi = posed_hi;
             draws_.push_back(d);
         }
     }
@@ -926,6 +932,86 @@ bool SceneRenderer::BoxInCullView(const ViewSetup& view, const LightBox& box) co
     return BoxInPlanes((box.lo + box.hi) * 0.5f, (box.hi - box.lo) * 0.5f, view.planes);
 }
 
+bool SceneRenderer::PartialShadows() const {
+    static const bool off = std::getenv("PT_SHADOW_PARTIAL") != nullptr && std::atoi(std::getenv("PT_SHADOW_PARTIAL")) == 0;
+    return toggles.shadow_partial && !off;
+}
+
+// Atlas tiles (x + y * kShadowTiles) for this frame's shadowed lights, the most important first. Each light keeps the tiles it had as long as no
+// other light needed them: after the camera turned away and back its depth is still in place, where tiles handed out in order of importance move
+// with every change of the ranking and are all drawn again. New lights take the tiles unused the longest. Empty when the lights do not all fit
+// this way (point lights need two tiles side by side, and spots can sit in halves of pairs): the caller then packs them in order.
+std::vector<uint32_t> SceneRenderer::PlaceShadowTiles(const std::vector<TileWish>& wishes) {
+    constexpr uint32_t kNone = ~0u;
+    std::vector<uint32_t> placed(wishes.size(), kNone);
+    bool taken[kShadowTiles][kShadowTiles] = {};
+    const auto take = [&](size_t i, uint32_t x, uint32_t y) {
+        placed[i] = x + y * kShadowTiles;
+        for (uint32_t k = 0; k < wishes[i].width; ++k) {
+            taken[y][x + k] = true;
+        }
+    };
+    for (size_t i = 0; i < wishes.size(); ++i) {
+        const TileWish& wish = wishes[i];
+        for (uint32_t cell = 0; wish.light != 0 && placed[i] == kNone && cell < kShadowTiles * kShadowTiles; cell += wish.width) {
+            const uint32_t x = cell % kShadowTiles;
+            const uint32_t y = cell / kShadowTiles;
+            const TileOwner& owner = shadow_owners_[y][x];
+            if (owner.light == wish.light && owner.width == wish.width && owner.part == 0 && !taken[y][x]) {
+                take(i, x, y);
+            }
+        }
+    }
+    for (size_t i = 0; i < wishes.size(); ++i) {
+        if (placed[i] != kNone) {
+            continue;
+        }
+        const uint32_t width = wishes[i].width;
+        uint32_t best = kNone;
+        uint32_t best_last = 0;
+        for (uint32_t cell = 0; cell < kShadowTiles * kShadowTiles; cell += width) {
+            const uint32_t x = cell % kShadowTiles;
+            const uint32_t y = cell / kShadowTiles;
+            const uint32_t mate = x ^ 1u;
+            if (taken[y][x] || (width == 2 && taken[y][mate])) {
+                continue;
+            }
+            // a spot in one half of a pair makes the whole pair useless to its point light, so a pair is as old as its younger half; of two equally
+            // old places, a spot takes the half of a pair that is split already
+            uint32_t last = shadow_owners_[y][x].last;
+            if (width == 2 || shadow_owners_[y][x].width == 2) {
+                last = std::max(last, shadow_owners_[y][mate].last);
+            }
+            if (width == 1 && taken[y][mate] && last > 0) {
+                --last;
+            }
+            if (best == kNone || last < best_last) {
+                best = cell;
+                best_last = last;
+            }
+        }
+        if (best == kNone) {
+            for (auto& row : shadow_owners_) {
+                std::fill(std::begin(row), std::end(row), TileOwner{});
+            }
+            return {};
+        }
+        take(i, best % kShadowTiles, best / kShadowTiles);
+    }
+    for (size_t i = 0; i < wishes.size(); ++i) {
+        const uint32_t x = placed[i] % kShadowTiles;
+        const uint32_t y = placed[i] / kShadowTiles;
+        for (uint32_t k = 0; k < wishes[i].width; ++k) {
+            TileOwner& owner = shadow_owners_[y][x + k];
+            if (owner.light != wishes[i].light && owner.width == 2) {
+                shadow_owners_[y][(x + k) ^ 1u].light = 0;  // the pair is broken up
+            }
+            owner = {wishes[i].light, frame_counter_ + 1, static_cast<uint8_t>(wishes[i].width), static_cast<uint8_t>(k)};
+        }
+    }
+    return placed;
+}
+
 void SceneRenderer::BuildShadowViews(const SceneLighting& lighting, const glm::vec3& eye) {
     shadow_views_.clear();
     shadow_reasons_.clear();
@@ -1069,7 +1155,27 @@ void SceneRenderer::BuildShadowViews(const SceneLighting& lighting, const glm::v
         }
         return false;
     };
-    for (const Candidate& c : candidates) {
+    std::vector<uint32_t> placed;
+    if (PartialShadows()) {
+        std::vector<TileWish> wishes;
+        wishes.reserve(candidates.size());
+        for (const Candidate& c : candidates) {
+            const SceneLight& src = *light_sources_[c.light];
+            TileWish wish;
+            wish.width = frame_->lights[c.light].position.w > 0.5f ? 1u : 2u;
+            if (!src.name.empty() || src.id != 0) {
+                wish.light = 1469598103934665603ull ^ src.id;
+                for (const char letter : src.name) {
+                    wish.light = (wish.light ^ static_cast<uint8_t>(letter)) * 1099511628211ull;
+                }
+                wish.light = ((wish.light ^ c.view_bit) * 1099511628211ull) | 1ull;
+            }
+            wishes.push_back(wish);
+        }
+        placed = PlaceShadowTiles(wishes);
+    }
+    for (size_t n = 0; n < candidates.size(); ++n) {
+        const Candidate& c = candidates[n];
         if (view_count_ + 2 > gpu::kMaxViews) {
             break;
         }
@@ -1078,7 +1184,10 @@ void SceneRenderer::BuildShadowViews(const SceneLighting& lighting, const glm::v
         const bool spot = g.position.w > 0.5f;
         uint32_t tx = 0;
         uint32_t ty = 0;
-        if (!allocate(spot ? 1u : 2u, 1u, tx, ty)) {
+        if (!placed.empty()) {
+            tx = placed[n] % kShadowTiles;
+            ty = placed[n] / kShadowTiles;
+        } else if (!allocate(spot ? 1u : 2u, 1u, tx, ty)) {
             continue;
         }
         const float tile_uv = static_cast<float>(shadow_tile) / static_cast<float>(shadow_size);
@@ -1311,6 +1420,112 @@ void SceneRenderer::RecordRayTracing(VkCommandBuffer cmd) {
     }
 }
 
+// The box around a draw's vertices as this frame's pose puts them (GpuMesh::bone_boxes), in world space. False when it cannot be told.
+bool SceneRenderer::PosedBox(const GpuMesh& mesh, const DrawItem& item, bool posed, glm::vec3& lo, glm::vec3& hi) {
+    GpuMesh::Box out;
+    const auto add = [&out](const glm::mat4& m, const GpuMesh::Box& box) {
+        const glm::vec3 middle = glm::vec3(m * glm::vec4((box.lo + box.hi) * 0.5f, 1.0f));
+        const glm::vec3 half = (box.hi - box.lo) * 0.5f;
+        const glm::vec3 reach = glm::abs(glm::vec3(m[0])) * half.x + glm::abs(glm::vec3(m[1])) * half.y + glm::abs(glm::vec3(m[2])) * half.z;
+        out.Add(middle - reach);
+        out.Add(middle + reach);
+    };
+    if (!mesh.rigid_box.Empty()) {
+        add(item.transform, mesh.rigid_box);
+    }
+    for (size_t bone = 0; bone < mesh.bone_boxes.size(); ++bone) {
+        if (mesh.bone_boxes[bone].Empty()) {
+            continue;
+        }
+        if (posed && bone >= item.skin.size()) {
+            return false;
+        }
+        add(posed ? item.transform * item.skin[bone] : item.transform, mesh.bone_boxes[bone]);  // not posed: drawn without its pose
+    }
+    lo = out.lo;
+    hi = out.hi;
+    return !out.Empty() && std::isfinite(lo.x + lo.y + lo.z + hi.x + hi.y + hi.z);
+}
+
+// The part of a shadow view's atlas tile a moving caster can draw into, with a margin of a few texels. False: it cannot reach the tile at all. The
+// caster is the box around its drawn vertices. Spot: the box's corners through the light's projection; the whole tile when one is at or behind the
+// light. Point: a half of the double paraboloid map (shadow.vert), a stereographic projection of directions: the cone of directions to the box's
+// sphere becomes a disc, and the straight edges between projected vertices stay inside it.
+bool SceneRenderer::CasterArea(const ShadowView& sv, const gpu::View& view, const Draw& d, VkRect2D& area) {
+    area = sv.rect;
+    if (!d.posed_box) {
+        return true;
+    }
+    glm::vec2 lo(1.0e30f);
+    glm::vec2 hi(-1.0e30f);
+    if (sv.frustum) {
+        for (int p = 0; p < 5; ++p) {
+            const glm::vec4& plane = sv.planes[p];
+            const glm::vec3 inner(plane.x > 0.0f ? d.posed_hi.x : d.posed_lo.x, plane.y > 0.0f ? d.posed_hi.y : d.posed_lo.y,
+                                  plane.z > 0.0f ? d.posed_hi.z : d.posed_lo.z);
+            if (glm::dot(glm::vec3(plane), inner) + plane.w < -1.0e-3f) {
+                return false;
+            }
+        }
+        for (int c = 0; c < 8; ++c) {
+            const glm::vec3 corner((c & 1) ? d.posed_hi.x : d.posed_lo.x, (c & 2) ? d.posed_hi.y : d.posed_lo.y,
+                                   (c & 4) ? d.posed_hi.z : d.posed_lo.z);
+            const glm::vec4 clip = view.view_projection * glm::vec4(corner, 1.0f);
+            if (clip.w <= 1.0e-3f) {
+                return true;
+            }
+            const glm::vec2 ndc = glm::vec2(clip.x, clip.y) / clip.w;
+            lo = glm::min(lo, ndc);
+            hi = glm::max(hi, ndc);
+        }
+    } else {
+        if (glm::distance(glm::clamp(sv.center, d.posed_lo, d.posed_hi), sv.center) > sv.radius * 1.001f + 1.0e-3f) {
+            return false;
+        }
+        const glm::vec3 c = glm::vec3(view.view * glm::vec4((d.posed_lo + d.posed_hi) * 0.5f, 1.0f));
+        const float reach = glm::length(d.posed_hi - d.posed_lo) * 0.5f;
+        const float distance = glm::length(c);
+        if (distance <= reach * 1.02f + 1.0e-3f) {
+            return true;  // the light is inside the sphere
+        }
+        const float open = std::asin(std::min(reach / distance, 1.0f));                         // half the cone's angle
+        const float theta = std::acos(std::clamp(view.eye.w * c.z / distance, -1.0f, 1.0f));  // from this half's axis
+        const float quarter = glm::half_pi<float>();
+        if (theta - open > quarter + 0.02f) {
+            return false;  // wholly in the other half
+        }
+        if (theta + open > quarter - 0.02f) {
+            return true;  // across the seam
+        }
+        const float near_edge = std::tan((theta - open) * 0.5f);
+        const float far_edge = std::tan((theta + open) * 0.5f);
+        const float flat = std::sqrt(c.x * c.x + c.y * c.y);
+        const glm::vec2 way = flat > 1.0e-6f ? glm::vec2(-c.x, -c.y) / flat : glm::vec2(1.0f, 0.0f);
+        const glm::vec2 middle = way * ((near_edge + far_edge) * 0.5f);
+        const glm::vec2 half((far_edge - near_edge) * 0.5f);
+        lo = middle - half;
+        hi = middle + half;
+    }
+    if (lo.x > 1.0f || lo.y > 1.0f || hi.x < -1.0f || hi.y < -1.0f) {
+        return false;
+    }
+    constexpr int32_t kMargin = 3;
+    const int32_t width = static_cast<int32_t>(sv.rect.extent.width);
+    const int32_t height = static_cast<int32_t>(sv.rect.extent.height);
+    const glm::vec2 size(static_cast<float>(width), static_cast<float>(height));
+    const glm::vec2 a = (glm::clamp(lo, -1.0f, 1.0f) * 0.5f + 0.5f) * size;
+    const glm::vec2 b = (glm::clamp(hi, -1.0f, 1.0f) * 0.5f + 0.5f) * size;
+    const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor(a.x)) - kMargin);
+    const int32_t y0 = std::max(0, static_cast<int32_t>(std::floor(a.y)) - kMargin);
+    const int32_t x1 = std::min(width, static_cast<int32_t>(std::ceil(b.x)) + kMargin);
+    const int32_t y1 = std::min(height, static_cast<int32_t>(std::ceil(b.y)) + kMargin);
+    if (x1 <= x0 || y1 <= y0) {
+        return false;
+    }
+    area = {{sv.rect.offset.x + x0, sv.rect.offset.y + y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
+    return true;
+}
+
 void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
     if (rt_active_ || rt_reflections_ || rt_ao_active_ || rt_contact_active_) {
         RecordRayTracing(cmd);
@@ -1337,8 +1552,22 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
     };
     // Per view: kept from the last frame, drawn in full, or (a moving caster reaches it) the static casters' depth restored from shadow_static_
     // or drawn and saved there, then the moving casters drawn on top. PT_SHADOW_STATIC=0: moving views are drawn in full every frame, as before.
+    // Partial updates (PartialShadows): a restore copies back only the part of the tile that moving casters were drawn into since the static
+    // casters were last whole there. Copying whole 1024x1024 tiles cost up to 2.3 ms a frame in the hallway (Switch Lite, GPU 921 MHz).
+    const bool partial = PartialShadows();
     enum : uint8_t { kKeep, kFull, kSave, kRestore };
     std::vector<uint8_t> mode(shadow_views_.size(), kFull);
+    std::vector<VkRect2D> copy_back(shadow_views_.size());  // kRestore: what to copy from shadow_static_
+    const auto unite = [](VkRect2D& into, const VkRect2D& r) {
+        if (into.extent.width == 0 || into.extent.height == 0) {
+            into = r;
+            return;
+        }
+        const int32_t x1 = std::max(into.offset.x + static_cast<int32_t>(into.extent.width), r.offset.x + static_cast<int32_t>(r.extent.width));
+        const int32_t y1 = std::max(into.offset.y + static_cast<int32_t>(into.extent.height), r.offset.y + static_cast<int32_t>(r.extent.height));
+        into.offset = {std::min(into.offset.x, r.offset.x), std::min(into.offset.y, r.offset.y)};
+        into.extent = {static_cast<uint32_t>(x1 - into.offset.x), static_cast<uint32_t>(y1 - into.offset.y)};
+    };
     uint32_t redrawn = static_cast<uint32_t>(shadow_views_.size());
     uint32_t restored = 0;
     shadow_moving_.clear();
@@ -1403,11 +1632,17 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
             mix(&sv_view.shadow, sizeof(sv_view.shadow));
             trace_matrices = hash;
             bool moving = false;
+            VkRect2D touched{};  // what the moving casters draw into this frame
             for (const Draw& d : draws_) {
                 if (!casts_into(sv, d)) {
                     continue;
                 }
                 if (d.previous_model != gpu::kInvalid) {
+                    VkRect2D area = sv.rect;
+                    if (partial && !CasterArea(sv, sv_view, d, area)) {
+                        continue;
+                    }
+                    unite(touched, area);
                     moving = true;
                     if (std::find(moving_meshes.begin(), moving_meshes.end(), d.mesh) == moving_meshes.end()) {
                         moving_meshes.push_back(d.mesh);
@@ -1457,26 +1692,36 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
                 tile = &shadow_tiles_.back();
             }
             // without moving casters the hash covers everything in the view; with them it covers the static part (what shadow_static_ holds)
+            const bool saved = use_static && tile->static_valid && tile->static_hash == hash;
+            copy_back[i] = partial && tile->atlas_hash == hash ? tile->dirty : sv.rect;
             if (!moving) {
-                mode[i] = (!tile->valid || tile->hash != hash) ? kFull : kKeep;
+                // the moving casters have left: put back what they were drawn over instead of drawing every caster again
+                mode[i] = tile->valid && tile->hash == hash ? kKeep : partial && saved ? kRestore : kFull;
                 tile->valid = true;
             } else if (use_static) {
-                mode[i] = (tile->static_valid && tile->static_hash == hash) ? kRestore : kSave;
+                // a light that changed since the last frame (the flashlight, a swinging lamp) is likely to change again: everything is drawn in one
+                // go, and its static casters are saved once they have been the same for two frames
+                const bool save = !partial || tile->seen_hash == hash;
+                mode[i] = saved ? kRestore : save ? kSave : kFull;
                 tile->static_hash = hash;
-                tile->static_valid = true;
+                tile->static_valid = saved || save;
                 tile->valid = false;  // the atlas holds the moving casters too
             } else {
                 mode[i] = kFull;
                 tile->valid = false;
             }
             tile->hash = hash;
+            tile->seen_hash = hash;
             if (mode[i] != kKeep) {
+                tile->atlas_hash = hash;
+                tile->dirty = !moving ? VkRect2D{} : mode[i] == kFull ? sv.rect : touched;
                 ++redrawn;
                 restored += mode[i] == kRestore ? 1u : 0u;
                 // a differently sized tile over the same atlas area no longer holds what its hash says
                 for (ShadowTile& other : shadow_tiles_) {
                     if (&other != tile && overlap(other.rect, sv.rect)) {
                         other.valid = false;
+                        other.atlas_hash = 0;
                         other.static_valid = other.static_valid && mode[i] != kSave;
                     }
                 }
@@ -1618,6 +1863,9 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
                 if (sv.frustum && !SphereInPlanes(d.center, d.radius, sv.planes)) {
                     continue;
                 }
+                if (VkRect2D area; partial && which == 2 && !CasterArea(sv, frame_->views[sv.view], d, area)) {
+                    continue;
+                }
                 DrawMesh(cmd, d, sv.view, 0, false, false, nullptr, sv.cull, true);
                 ++shadow_draw_count;
                 shadow_triangle_count += d.sub->index_count / 3;
@@ -1659,7 +1907,10 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
             if (mode[i] != kSave && mode[i] != kRestore) {
                 continue;
             }
-            const VkRect2D& r = shadow_views_[i].rect;
+            const VkRect2D& r = mode[i] == kRestore ? copy_back[i] : shadow_views_[i].rect;
+            if (r.extent.width == 0 || r.extent.height == 0) {
+                continue;  // nothing moving was drawn into the tile since
+            }
             VkImageCopy region{};
             region.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
             region.dstSubresource = region.srcSubresource;
@@ -1669,7 +1920,9 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
             (mode[i] == kSave ? save : restore).push_back(region);
         }
         // the saved and restored areas are different tiles, so both copies can run back to back
-        UseTargets(cmd, {{&shadow_, VK_IMAGE_LAYOUT_GENERAL}, {&shadow_static_, VK_IMAGE_LAYOUT_GENERAL}});
+        if (!save.empty() || !restore.empty()) {
+            UseTargets(cmd, {{&shadow_, VK_IMAGE_LAYOUT_GENERAL}, {&shadow_static_, VK_IMAGE_LAYOUT_GENERAL}});
+        }
         if (!save.empty()) {
             vkCmdCopyImage(cmd, shadow_.image.image, VK_IMAGE_LAYOUT_GENERAL, shadow_static_.image.image, VK_IMAGE_LAYOUT_GENERAL,
                            static_cast<uint32_t>(save.size()), save.data());

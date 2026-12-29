@@ -1351,6 +1351,25 @@ std::unique_ptr<GpuMesh> SceneRenderer::Upload(const MeshData& data) {
     if (vertex_bytes == 0 || index_bytes == 0) {
         return nullptr;
     }
+    for (const SubMesh& sub : data.submeshes) {
+        for (uint32_t k = 0; k < sub.index_count; ++k) {
+            const Vertex& v = data.vertices[static_cast<size_t>(static_cast<int64_t>(data.indices[sub.first_index + k]) + sub.vertex_offset)];
+            bool weighted = false;
+            for (int j = 0; sub.skinned && j < 4; ++j) {
+                if (v.weights[j] == 0) {
+                    continue;
+                }
+                weighted = true;
+                if (v.joints[j] >= mesh->bone_boxes.size()) {
+                    mesh->bone_boxes.resize(static_cast<size_t>(v.joints[j]) + 1);
+                }
+                mesh->bone_boxes[v.joints[j]].Add(v.position);
+            }
+            if (!weighted) {
+                mesh->rigid_box.Add(v.position);
+            }
+        }
+    }
     const VkBufferUsageFlags rt_usage =
         ctx.ray_query ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0;
     ctx.CreateBuffer(mesh->vertices, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rt_usage, false);

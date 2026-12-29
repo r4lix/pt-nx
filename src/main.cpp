@@ -1590,6 +1590,8 @@ void DrawSwitchSection(App& app) {
     ImGui::SameLine();
     ImGui::Checkbox("Probe culling per subgroup", &t.probe_subgroup);
     ImGui::Checkbox("Light culling per subgroup", &t.light_subgroup);
+    ImGui::SameLine();
+    ImGui::Checkbox("Partial shadow updates", &t.shadow_partial);
     ImGui::Checkbox("Skip models behind occluders", &t.model_occlusion);
     ImGui::Checkbox("Half-res effects", &t.vfx_half_res);
     {

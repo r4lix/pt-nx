@@ -69,6 +69,19 @@ struct GpuMesh {
     glm::vec3 bounds_min{0.0f};
     glm::vec3 bounds_max{0.0f};
     bool skinned = false;
+    // The boxes (in the mesh's own space) around the vertices each bone moves and around those no bone moves. A drawn vertex is a weighted mean of
+    // where its bones put it, so the box around the bones' moved boxes holds every vertex: a pose's bounds without the slack of bounds_min/max
+    struct Box {
+        glm::vec3 lo{1.0e30f};
+        glm::vec3 hi{-1.0e30f};
+        bool Empty() const { return lo.x > hi.x; }
+        void Add(const glm::vec3& p) {
+            lo = glm::min(lo, p);
+            hi = glm::max(hi, p);
+        }
+    };
+    std::vector<Box> bone_boxes;  // by joint index
+    Box rigid_box;
 };
 
 MeshData MakeBoxMesh(glm::vec3 half_extent);
