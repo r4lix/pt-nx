@@ -188,6 +188,7 @@ public:
     void DropPrefetch();
     void PrefetchMazeFor(std::string_view floor);
     uint32_t LoadCount() const { return load_count_; }
+    bool PrefetchAllowed() const { return prefetch_allowed_; }
     void SetPrefetchAllowed(bool allowed) {
         prefetch_allowed_ = allowed;
         if (!allowed) {

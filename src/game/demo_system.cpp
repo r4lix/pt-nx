@@ -3,10 +3,18 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <format>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
 
+#include "engine/assets/fmdl.h"
+#include "engine/assets/ftex.h"
 #include "engine/audio/dsp.h"
 #include "engine/core/log.h"
 #include "engine/core/strcode.h"
@@ -289,6 +297,122 @@ glm::mat4 PlayingDemo::Transform() const {
     return Compose(rotation, translation);
 }
 
+struct DemoSystem::Ahead {
+    struct ModelRead {
+        std::string path;
+        std::shared_ptr<FmdlModel> model;
+        std::vector<std::pair<std::string, std::shared_ptr<FtexTexture>>> textures;
+    };
+    enum class Step { Streams, Lookup, Models, Warm };
+
+    explicit Ahead(const Vfs& files) : vfs(files) {}
+    ~Ahead() {
+        {
+            std::lock_guard lock(mutex);
+            streams.clear();
+            models.clear();
+        }
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void Start() {
+        done = false;
+        worker = std::thread([this] { Run(); });
+    }
+
+    void Run() {
+        const auto start = std::chrono::steady_clock::now();
+        for (;;) {
+            std::string path;
+            bool model = false;
+            {
+                std::lock_guard lock(mutex);
+                busy.clear();
+                std::vector<std::string>& left = streams.empty() ? models : streams;
+                model = streams.empty();
+                if (left.empty()) {
+                    done = true;
+                    worker_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                    read.notify_all();
+                    return;
+                }
+                path = std::move(left.back());
+                left.pop_back();
+                busy = model ? std::string() : path;
+            }
+            if (model) {
+                ModelRead result = ReadModel(path);
+                std::lock_guard lock(mutex);
+                model_reads.push_back(std::move(result));
+            } else {
+                StreamRead result = ReadStream(vfs, path);
+                std::lock_guard lock(mutex);
+                stream_reads.push_back(std::move(result));
+                busy.clear();
+                read.notify_all();
+            }
+        }
+    }
+
+    ModelRead ReadModel(const std::string& path) {
+        ModelRead result;
+        result.path = path;
+        auto model = std::make_shared<FmdlModel>();
+        const auto bytes = vfs.ReadFile(path);
+        if (!bytes || !LoadFmdl(*bytes, path, *model)) {
+            return result;
+        }
+        for (const FmdlMaterial& material : model->materials) {
+            for (const auto& [slot, texture] : material.textures) {
+                const std::string stem = FtexStem(texture);
+                if (!texture.empty() && textures.insert(stem).second) {
+                    auto ftex = std::make_shared<FtexTexture>();
+                    if (LoadFtex(vfs.Textures(), stem, *ftex)) {
+                        result.textures.emplace_back(texture, std::move(ftex));
+                    }
+                }
+            }
+        }
+        result.model = std::move(model);
+        return result;
+    }
+
+    // For a cutscene that starts now: its stream if it has been read (waits for it while it is being read), and the worker leaves it alone.
+    std::optional<StreamRead> Take(const std::string& stream_path) {
+        std::unique_lock lock(mutex);
+        std::erase(streams, stream_path);
+        read.wait(lock, [&] { return busy != stream_path; });
+        for (auto it = stream_reads.begin(); it != stream_reads.end(); ++it) {
+            if (it->stream_path == stream_path) {
+                StreamRead result = std::move(*it);
+                stream_reads.erase(it);
+                return result;
+            }
+        }
+        return std::nullopt;
+    }
+
+    const Vfs& vfs;
+    std::mutex mutex;
+    std::condition_variable read;
+    std::string busy;
+    std::vector<std::string> streams;
+    std::vector<std::string> models;
+    std::vector<StreamRead> stream_reads;
+    std::vector<ModelRead> model_reads;
+    std::unordered_set<std::string> textures;  // loaded or read already; the worker's while it runs
+    bool done = false;
+    double worker_ms = 0.0;
+    std::thread worker;
+    Step step = Step::Streams;
+    std::vector<std::string> demos;
+    std::unordered_set<std::string> known_models;
+    size_t streams_read = 0;
+    size_t models_read = 0;
+};
+
 DemoSystem::DemoSystem(Game& game) : game_(game), gimmicks_(std::make_unique<GimmickAnimation>(game)) {
     for (const char* name : {"Play", "Start", "PlayInit", "Finish", "PlayEnd", "Interrupt", "Skip", "FinishMotion", "OpenDoor20", "hideOcho",
                              "InvisibleStaticModel", "PadEnable", "DisableOption", "Endf120", "PlayRadio", "PlayGimmick", "enable_vfx_dust_glass",
@@ -346,46 +470,187 @@ std::string DemoSystem::MessageName(uint64_t hash) const {
     return it == message_names_.end() ? std::format("{:#x}", hash) : it->second;
 }
 
-std::shared_ptr<DemoStreamData> DemoSystem::LoadStream(DemoInfo& info) {
-    if (info.stream || info.stream_failed || info.stream_path.empty()) {
-        return info.stream;
-    }
-    std::string path = info.stream_path;
+DemoSystem::StreamRead DemoSystem::ReadStream(const Vfs& vfs, const std::string& stream_path) {
+    StreamRead read;
+    read.stream_path = read.path = stream_path;
     std::optional<std::vector<uint8_t>> bytes;
-    const size_t slash = path.find_last_of('/');
+    const size_t slash = stream_path.find_last_of('/');
     if (slash != std::string::npos) {
-        const std::string localized = path.substr(0, slash + 1) + "#Eng/" + path.substr(slash + 1);
-        bytes = game_.GetVfs().ReadFile(localized);
+        const std::string localized = stream_path.substr(0, slash + 1) + "#Eng/" + stream_path.substr(slash + 1);
+        bytes = vfs.ReadFile(localized);
         if (bytes) {
-            path = localized;
+            read.path = localized;
         }
     }
     if (!bytes) {
-        bytes = game_.GetVfs().ReadFile(path);
+        bytes = vfs.ReadFile(stream_path);
     }
-    if (!bytes) {
-        LogWarn("demo: stream {} not found", path);
-        info.stream_failed = true;
-        return nullptr;
+    read.found = bytes.has_value();
+    if (bytes) {
+        read.stream = std::make_shared<DemoStreamData>();
+        if (!read.stream->Load(std::move(*bytes), &read.error)) {
+            read.stream.reset();
+        }
     }
-    auto stream = std::make_shared<DemoStreamData>();
-    std::string error;
-    if (!stream->Load(std::move(*bytes), &error)) {
-        LogWarn("demo: stream {} unreadable: {}", path, error);
+    return read;
+}
+
+std::shared_ptr<DemoStreamData> DemoSystem::TakeStream(DemoInfo& info, StreamRead read) {
+    if (!read.stream) {
+        if (read.found) {
+            LogWarn("demo: stream {} unreadable: {}", read.path, read.error);
+        } else {
+            LogWarn("demo: stream {} not found", read.path);
+        }
         info.stream_failed = true;
         return nullptr;
     }
     std::string messages;
-    for (const anim::StreamEvent* e : stream->events) {
+    for (const anim::StreamEvent* e : read.stream->events) {
         if (e->exec && e->functor == kFunctorMessage) {
             messages += std::format(" {}@{}", MessageName(e->String(kKeyMessage)), e->Start());
         }
     }
-    LogInfo("demo: {} stream {} ({} frames, DemoData {}, {} actors, {} tracks, {} events{}), messages:{}", info.demo_id, path, stream->length_frames,
-            info.length_frames, stream->file.Actors().size(), stream->tracks.size(), stream->events.size(),
-            stream->sound_wem.empty() ? "" : std::format(", {} byte sound stream", stream->sound_wem.size()), messages.empty() ? " none" : messages);
-    info.stream = stream;
-    return stream;
+    const DemoStreamData& stream = *read.stream;
+    LogInfo("demo: {} stream {} ({} frames, DemoData {}, {} actors, {} tracks, {} events{}), messages:{}", info.demo_id, read.path, stream.length_frames,
+            info.length_frames, stream.file.Actors().size(), stream.tracks.size(), stream.events.size(),
+            stream.sound_wem.empty() ? "" : std::format(", {} byte sound stream", stream.sound_wem.size()), messages.empty() ? " none" : messages);
+    info.stream = std::move(read.stream);
+    return info.stream;
+}
+
+std::shared_ptr<DemoStreamData> DemoSystem::LoadStream(DemoInfo& info) {
+    if (info.stream || info.stream_failed || info.stream_path.empty()) {
+        return info.stream;
+    }
+    if (ahead_) {
+        if (std::optional<StreamRead> read = ahead_->Take(info.stream_path)) {
+            return TakeStream(info, std::move(*read));
+        }
+    }
+    return TakeStream(info, ReadStream(game_.GetVfs(), info.stream_path));
+}
+
+void DemoSystem::StartAhead() {
+    ahead_started_ = true;
+    static const char* setting = std::getenv("PT_DEMO_AHEAD");  // measurement: 0 = everything is read when a cutscene starts
+    if (game_.Config().theater || !game_.Stages().PrefetchAllowed() || (setting && std::atoi(setting) == 0)) {
+        return;
+    }
+    auto ahead = std::make_unique<Ahead>(game_.GetVfs());
+    std::unordered_set<std::string> seen;
+    for (const auto& [id, info] : demos_) {
+        ahead->demos.push_back(id);
+        if (!info->stream && !info->stream_failed && !info->stream_path.empty() && seen.insert(info->stream_path).second) {
+            ahead->streams.push_back(info->stream_path);
+        }
+    }
+    ahead->streams_read = ahead->streams.size();
+    ahead->Start();
+    ahead_ = std::move(ahead);
+}
+
+void DemoSystem::PrepareAhead() {
+    Ahead& ahead = *ahead_;
+    const auto worker_done = [&] {
+        std::lock_guard lock(ahead.mutex);
+        return ahead.done && ahead.stream_reads.empty() && ahead.model_reads.empty();
+    };
+    const auto each_demo = [&](const std::function<void(const PlayingDemo&)>& fn) {
+        const std::string id = std::move(ahead.demos.back());
+        ahead.demos.pop_back();
+        if (auto found = demos_.find(id); found != demos_.end() && found->second->stream) {
+            PlayingDemo demo;
+            demo.demo_id = id;
+            demo.info = found->second;
+            demo.stream = found->second->stream;
+            for (const DemoControlCharacter& c : demo.info->control_characters) {
+                if (c.character_id == "Player") {
+                    demo.player_model = c.model;
+                }
+            }
+            fn(demo);
+        }
+    };
+    const auto all_demos = [&] {
+        for (const auto& [id, info] : demos_) {
+            ahead.demos.push_back(id);
+        }
+    };
+    switch (ahead.step) {
+    case Ahead::Step::Streams: {
+        std::optional<StreamRead> read;
+        {
+            std::lock_guard lock(ahead.mutex);
+            if (!ahead.stream_reads.empty()) {
+                read = std::move(ahead.stream_reads.back());
+                ahead.stream_reads.pop_back();
+            }
+        }
+        if (read) {
+            for (const auto& [id, info] : demos_) {
+                if (info->stream_path == read->stream_path && !info->stream && !info->stream_failed) {
+                    TakeStream(*info, *read);
+                }
+            }
+        } else if (worker_done()) {
+            ahead.worker.join();
+            ahead.known_models = game_.Models().Paths();
+            ahead.step = Ahead::Step::Lookup;
+        }
+        break;
+    }
+    case Ahead::Step::Lookup:
+        if (!ahead.demos.empty()) {
+            each_demo([&](const PlayingDemo& demo) {
+                EachModel(demo, [&](const std::string&, const ModelSource& source, bool) {
+                    if (source.drawn && ahead.known_models.insert(source.fmdl).second) {
+                        ahead.models.push_back(source.fmdl);
+                    }
+                });
+            });
+        } else {
+            ahead.models_read = ahead.models.size();
+            ahead.textures = game_.Models().Textures().Names();
+            ahead.step = Ahead::Step::Models;
+            ahead.Start();
+        }
+        break;
+    case Ahead::Step::Models: {
+        std::optional<Ahead::ModelRead> read;
+        {
+            std::lock_guard lock(ahead.mutex);
+            if (!ahead.model_reads.empty()) {
+                read = std::move(ahead.model_reads.back());
+                ahead.model_reads.pop_back();
+            }
+        }
+        if (read && read->model) {
+            TextureManager& textures = game_.Models().Textures();
+            std::vector<std::string> adopted;
+            for (auto& [path, ftex] : read->textures) {
+                if (textures.AdoptDecoded(path, std::move(ftex))) {
+                    adopted.push_back(path);
+                }
+            }
+            game_.Models().Get(read->path, read->model.get());
+            textures.DropDecoded(adopted);
+        } else if (!read && worker_done()) {
+            ahead.worker.join();
+            all_demos();
+            ahead.step = Ahead::Step::Warm;
+        }
+        break;
+    }
+    case Ahead::Step::Warm:
+        if (!ahead.demos.empty()) {
+            each_demo([&](const PlayingDemo& demo) { PreloadModels(demo); });
+        } else {
+            LogInfo("demo: {} streams and {} models read ahead of their cutscenes ({:.0f} ms of a worker)", ahead.streams_read, ahead.models_read, ahead.worker_ms);
+            ahead_.reset();
+        }
+        break;
+    }
 }
 
 std::shared_ptr<const anim::Skeleton> DemoSystem::LoadSkeleton(const std::string& fmdl) {
@@ -609,6 +874,9 @@ bool DemoSystem::Play(std::string_view demo_id) {
     PreloadModels(demo);
     Notify(demo, "PlayInit");
     playing_.push_back(std::move(demo));
+    if (!ahead_started_) {
+        StartAhead();
+    }
     return true;
 }
 
@@ -803,6 +1071,9 @@ void DemoSystem::Restart(PlayingDemo& demo) {
 }
 
 void DemoSystem::Update(float dt) {
+    if (ahead_) {
+        PrepareAhead();
+    }
     for (size_t i = 0; i < playing_.size(); ++i) {
         PlayingDemo& demo = playing_[i];
         if (demo.finished) {
@@ -1065,7 +1336,7 @@ DemoSystem::ModelSource DemoSystem::ResolveModel(const PlayingDemo& demo, const 
     return source;
 }
 
-void DemoSystem::PreloadModels(PlayingDemo& demo) {
+void DemoSystem::EachModel(const PlayingDemo& demo, const std::function<void(const std::string& name, const ModelSource& source, bool skinned)>& fn) {
     if (!demo.stream) {
         return;
     }
@@ -1078,7 +1349,12 @@ void DemoSystem::PreloadModels(PlayingDemo& demo) {
             continue;
         }
         const bool skinned = e->ints.size() >= 2 && e->ints[1] == 1;
-        const ModelSource source = ResolveModel(demo, name, skinned);
+        fn(name, ResolveModel(demo, name, skinned), skinned);
+    }
+}
+
+void DemoSystem::PreloadModels(const PlayingDemo& demo) {
+    EachModel(demo, [&](const std::string& name, const ModelSource& source, bool skinned) {
         if (source.drawn) {
             game_.Models().Get(source.fmdl);
         }
@@ -1086,7 +1362,7 @@ void DemoSystem::PreloadModels(PlayingDemo& demo) {
             LoadHelpBones(HelpBonePath(demo, name));
             LoadSimRig(PartsPath(demo, name), source.fmdl);
         }
-    }
+    });
 }
 
 void DemoSystem::CreateModel(PlayingDemo& demo, const anim::StreamEvent& e) {

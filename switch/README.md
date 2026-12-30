@@ -137,6 +137,26 @@ vertices of each bone, moved by the pose); the static depth of a light that is i
 shadows 4.2 -> 2.4 ms, scene 26.0 -> 24.0 ms. With the light culling 22.5 ms, the slowest 1% of the frames 39.8 -> 31.8 ms, and no late frame
 (before: 16 of 518). 11,100 maps on six floors compared with full redraws: not a texel differs. `PT_SHADOW_PARTIAL=0` for A/B runs.
 
+**Loop doors and cutscenes without freezes** (1.0.3). Every loop door stopped the game for 130 to 210 ms, up to 0.3 s in a long session, and a
+cutscene for up to 0.2 s the first time it started. All of it was work on the game thread that did not have to be there:
+
+- Unloading the old hallway built the collision of the rest again (50 ms at 1785 MHz, 125 at 1020). Its pieces are now switched off in the
+  collision that is there, and the next load builds it anew in the background as before.
+- The old hallway's data (its fox2 files: 5,400 entities with 54,000 properties) was freed at once, 55 to 125 ms and more the longer the game
+  ran, and the same package was parsed again for the next loop, with the allocator's one lock taken most of the time. What a package is
+  parsed into is const, so a hallway that goes away now leaves it to the next one from the same package (up to three are kept); what is no
+  longer needed is freed 1 ms a tick.
+- Cutscenes read and decoded their stream and models when they started. A worker reads all of them ahead once the first one plays (0.6 s of
+  one core, about 100 MB), and the game thread takes them over one a tick. `PT_DEMO_AHEAD=0` for A/B runs.
+- The log went to the SD card 1 KB at a time, 3 to 5 ms each, and a loop door writes 20 KB of it. It now goes out once a second.
+
+Switch Lite, hallway f040, nine loop doors in 122 s, 896x504, GPU 921 MHz, memory 2000 MHz: frames over 40 ms 40 -> 0, the longest 187 -> 36
+ms. Checked on the console: hallways that took over the old one's data against a new parse field by field, the kept collision against a new
+build with 72,000 rays and spheres: no difference.
+
+**Uploads that nobody waits for** (1.0.3). A texture or a mesh loaded while playing was copied with a submission the game thread waited for,
+behind the frame the GPU was drawing. The copy is now left alone; what reads the result is submitted later on the same queue, behind the
+barrier the copy ends with. 73 models that load while playing: 148 -> 83 ms.
 **Door stutter and post-processing** (Luke Warner). A change of the scene size (the adaptive size, a door scene) no longer waits for the GPU:
 the old targets are kept until the frame still in flight is done. The lens flare target is cleared and read only on frames that draw a
 flare; when no anti-aliasing, depth of field or motion blur runs between the tonemap and the colour LUT, the tonemap pass applies the LUT
@@ -154,7 +174,7 @@ Set them from `romfs:/test_env.txt` inside an experiment .nro (one `NAME=VALUE` 
 `PT_CYCLE=1` switches probes/lights on and off in turns, `PT_SHADER_STATS=<shader list|*>` logs NVK register counts and the compiled
 assembly, `PT_SIZE_CYCLE=512x288,960x540,...` sweeps sizes, `PT_LOCK30=0`, `PT_OVERLAY=1`, `PT_LIGHT_FULL=1`, `PT_PROBE_FULL=1`,
 `PT_VFX_FULL=1`, `PT_GBUFFER_EARLY=0`, `PT_GBUFFER_VARIANTS=0`, `PT_SHARPEN=0`, `PT_SHADOW_CACHE=0`, `PT_SHADOW_PARTIAL=0`, `PT_PROBE_CULL=0`,
-`PT_LIGHT_CULL=0` turn single optimisations off for A/B runs.
+`PT_LIGHT_CULL=0`, `PT_DEMO_AHEAD=0` turn single optimisations off for A/B runs.
 `PT_PIPELINE_CACHE=0` (no pipeline cache), `PT_GBUFFER_ASYNC=0` (G-buffer variants built in the frame), `PT_PROBE_LIST=0` (one box per probe),
 `PT_MODEL_OCCLUSION=0` (models behind occluders drawn too), `PT_POST_LEAN=0` (the flare target cleared and read every frame,
 the colour LUT as its own pass; see Post-processing below) likewise. Clocks for a run: `PT_GPU_MHZ=<n>`

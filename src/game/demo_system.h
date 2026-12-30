@@ -3,6 +3,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -20,6 +21,7 @@
 #include "game/gimmick_animation.h"
 
 namespace pt {
+class Vfs;
 struct GpuMesh;
 struct DrawItem;
 }
@@ -279,7 +281,21 @@ public:
     float time_scale = 1.0f;
 
 private:
+    struct StreamRead {
+        std::string stream_path;
+        std::string path;
+        std::string error;
+        bool found = false;
+        std::shared_ptr<DemoStreamData> stream;
+    };
+    static StreamRead ReadStream(const Vfs& vfs, const std::string& stream_path);
+    std::shared_ptr<DemoStreamData> TakeStream(DemoInfo& info, StreamRead read);
     std::shared_ptr<DemoStreamData> LoadStream(DemoInfo& info);
+    // Streams and models of every known cutscene, read by a worker once the first one plays and taken over a piece a tick. Read when a cutscene
+    // starts, they stopped the game for up to 0.2 s.
+    struct Ahead;
+    void StartAhead();
+    void PrepareAhead();
     std::shared_ptr<const anim::Skeleton> LoadSkeleton(const std::string& fmdl);
     std::shared_ptr<const anim::HelpBones> LoadHelpBones(const std::string& path);
     std::string HelpBonePath(const PlayingDemo& demo, const std::string& model) const;
@@ -312,7 +328,8 @@ private:
     };
     std::string EventModelName(const PlayingDemo& demo, const anim::StreamEvent& event) const;
     ModelSource ResolveModel(const PlayingDemo& demo, const std::string& name, bool skinned);
-    void PreloadModels(PlayingDemo& demo);
+    void EachModel(const PlayingDemo& demo, const std::function<void(const std::string& name, const ModelSource& source, bool skinned)>& fn);
+    void PreloadModels(const PlayingDemo& demo);
     void CreateModel(PlayingDemo& demo, const anim::StreamEvent& event);
     DemoModel* FindModel(PlayingDemo& demo, std::string_view name);
     DemoLight* FindLight(PlayingDemo& demo, std::string_view name);
@@ -369,6 +386,8 @@ private:
     };
     LensSample lens_history_[4];
     bool holding_camera_ = false;
+    std::unique_ptr<Ahead> ahead_;
+    bool ahead_started_ = false;
 };
 
 }
