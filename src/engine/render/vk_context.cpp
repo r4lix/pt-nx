@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "engine/core/crash_report.h"
 #include "engine/core/log.h"
@@ -363,6 +364,7 @@ bool Context::Init(SDL_Window* window, bool validation) {
 void Context::Shutdown() {
     if (device) {
         vkDeviceWaitIdle(device);
+        CollectUploads(0);
         ClosePipelineCache(device);
         DestroySwapchain();
         if (upload_pool_) {
@@ -636,7 +638,7 @@ void Context::DestroyBuffer(Buffer& buffer) {
     buffer = Buffer{};
 }
 
-void Context::Submit(const std::function<void(VkCommandBuffer)>& record) {
+VkCommandBuffer Context::RecordOnce(const std::function<void(VkCommandBuffer)>& record) {
     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     alloc.commandPool = upload_pool_;
     alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -648,6 +650,10 @@ void Context::Submit(const std::function<void(VkCommandBuffer)>& record) {
     vkBeginCommandBuffer(cmd, &begin);
     record(cmd);
     vkEndCommandBuffer(cmd);
+    return cmd;
+}
+
+VkFence Context::SubmitOnce(VkCommandBuffer cmd, const char* where) {
     VkCommandBufferSubmitInfo cmd_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     cmd_info.commandBuffer = cmd;
     VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
@@ -656,10 +662,42 @@ void Context::Submit(const std::function<void(VkCommandBuffer)>& record) {
     VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence;
     vkCreateFence(device, &fence_info, nullptr, &fence);
-    CheckDeviceLost(vkQueueSubmit2(queue, 1, &submit, fence), "one-time submit");
+    CheckDeviceLost(vkQueueSubmit2(queue, 1, &submit, fence), where);
+    return fence;
+}
+
+void Context::Submit(const std::function<void(VkCommandBuffer)>& record) {
+    const VkCommandBuffer cmd = RecordOnce(record);
+    const VkFence fence = SubmitOnce(cmd, "one-time submit");
     CheckDeviceLost(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "one-time submit wait");
     vkDestroyFence(device, fence, nullptr);
     vkFreeCommandBuffers(device, upload_pool_, 1, &cmd);
+}
+
+void Context::SubmitUpload(Buffer& staging, const std::function<void(VkCommandBuffer)>& record) {
+    PendingUpload upload;
+    upload.cmd = RecordOnce(record);
+    upload.fence = SubmitOnce(upload.cmd, "upload submit");
+    upload.staging = std::exchange(staging, Buffer{});
+    upload_bytes_ += upload.staging.size;
+    uploads_.push_back(upload);
+    CollectUploads();
+}
+
+void Context::CollectUploads(VkDeviceSize keep) {
+    while (!uploads_.empty()) {
+        PendingUpload& upload = uploads_.front();
+        if (upload_bytes_ > keep) {
+            CheckDeviceLost(vkWaitForFences(device, 1, &upload.fence, VK_TRUE, UINT64_MAX), "upload wait");
+        } else if (vkGetFenceStatus(device, upload.fence) == VK_NOT_READY) {
+            return;
+        }
+        vkDestroyFence(device, upload.fence, nullptr);
+        vkFreeCommandBuffers(device, upload_pool_, 1, &upload.cmd);
+        upload_bytes_ -= upload.staging.size;
+        DestroyBuffer(upload.staging);
+        uploads_.pop_front();
+    }
 }
 
 bool Context::Upload(Buffer& dst, const void* data, VkDeviceSize size) {
@@ -669,11 +707,19 @@ bool Context::Upload(Buffer& dst, const void* data, VkDeviceSize size) {
     }
     std::memcpy(staging.mapped, data, static_cast<size_t>(size));
     vmaFlushAllocation(allocator, staging.allocation, 0, size);
-    Submit([&](VkCommandBuffer cmd) {
+    SubmitUpload(staging, [&](VkCommandBuffer cmd) {
         VkBufferCopy region{0, 0, size};
         vkCmdCopyBuffer(cmd, staging.buffer, dst.buffer, 1, &region);
+        VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+        VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.memoryBarrierCount = 1;
+        dependency.pMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(cmd, &dependency);
     });
-    DestroyBuffer(staging);
     return true;
 }
 

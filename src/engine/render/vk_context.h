@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include <functional>
 #include <string>
 #include <vector>
@@ -71,6 +72,11 @@ public:
     void DestroyBuffer(Buffer& buffer);
 
     void Submit(const std::function<void(VkCommandBuffer)>& record);
+    // A copy out of a staging buffer that nobody waits for: what reads the result is submitted later on the same queue, behind the barrier the copy
+    // has to end with. The staging buffer is taken over and freed when the GPU is through with it (waiting here cost the rest of the frame's GPU
+    // time for every texture and mesh loaded while playing).
+    void SubmitUpload(Buffer& staging, const std::function<void(VkCommandBuffer)>& record);
+    void CollectUploads(VkDeviceSize keep = kPendingUploadBytes);
     bool Upload(Buffer& dst, const void* data, VkDeviceSize size);
 
     VkInstance instance = VK_NULL_HANDLE;
@@ -106,6 +112,16 @@ public:
     void CheckDeviceLost(VkResult result, const char* where);
 
 private:
+    VkCommandBuffer RecordOnce(const std::function<void(VkCommandBuffer)>& record);
+    VkFence SubmitOnce(VkCommandBuffer cmd, const char* where);
+    static constexpr VkDeviceSize kPendingUploadBytes = VkDeviceSize(64) << 20;
+    struct PendingUpload {
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        Buffer staging;
+    };
+    std::deque<PendingUpload> uploads_;
+    VkDeviceSize upload_bytes_ = 0;
     VkCommandPool upload_pool_ = VK_NULL_HANDLE;
     SwapchainHooks* swapchain_owner_ = nullptr;
 };

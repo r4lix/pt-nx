@@ -424,6 +424,7 @@ bool Renderer::BeginFrame(bool present) {
     }
     grain[0] = 0.0f;
     ++frames_begun_;
+    ctx_.CollectUploads();
     // this slot's fence is signalled: images retired two or more frames ago are no longer used by any frame in flight
     for (auto it = retired_images_.begin(); it != retired_images_.end();) {
         if (frames_begun_ >= it->first + kFramesInFlight) {
