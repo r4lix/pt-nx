@@ -34,6 +34,14 @@ void LogSetFile(const char* path) {
         std::fclose(g_log_file);
     }
     g_log_file = std::fopen(path, "w");
+#ifdef PT_SWITCH
+    // stdio's own buffer is 1 KB, and the SD card takes about 3 ms for each write: the 150 to 250 lines of a loop door were 50 ms and more of the
+    // game thread. With room for a second of lines only the flush below writes.
+    if (g_log_file) {
+        static char buffer[128 * 1024];
+        std::setvbuf(g_log_file, buffer, _IOFBF, sizeof(buffer));
+    }
+#endif
 }
 
 double LogSeconds() {
