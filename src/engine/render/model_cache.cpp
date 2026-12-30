@@ -370,6 +370,13 @@ const ModelEntry* ModelCache::Load(const std::string& path, const std::string& k
     bool skinned = false;
     for (size_t i = 0; i < model.mesh.submeshes.size(); ++i) {
         SubMesh& sub = model.mesh.submeshes[i];
+        for (uint32_t k = 0; k < sub.index_count; ++k) {
+            const size_t at = static_cast<size_t>(static_cast<int64_t>(model.mesh.indices[sub.first_index + k]) + sub.vertex_offset);
+            if (at < model.mesh.vertices.size()) {
+                sub.bounds_min = glm::min(sub.bounds_min, model.mesh.vertices[at].position);
+                sub.bounds_max = glm::max(sub.bounds_max, model.mesh.vertices[at].position);
+            }
+        }
         const uint32_t local = sub.material;
         const FmdlMeshInfo& info = model.meshes[i];
         if (local < model.materials.size()) {

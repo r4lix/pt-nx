@@ -40,6 +40,9 @@ struct SubMesh {
     bool shadow = true;
     bool shadow_double_sided = false;
     uint16_t group = 0;
+    // the box around the vertices it draws, in the mesh's own space (min > max: not known)
+    glm::vec3 bounds_min{1.0e30f};
+    glm::vec3 bounds_max{-1.0e30f};
 };
 
 struct MeshGroup {

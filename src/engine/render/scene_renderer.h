@@ -148,6 +148,7 @@ struct RenderToggles {
     bool model_occlusion = true;     // models hidden behind the level's occluders are not drawn in camera views (PT_MODEL_OCCLUSION=0 off)
     bool light_subgroup = true;      // the half-resolution lights skip, per subgroup of pixels, those that cannot reach them (PT_LIGHT_CULL=0 off)
     bool shadow_partial = true;      // shadow maps: lights keep their tiles, only what moving casters touched is put back (PT_SHADOW_PARTIAL=0 off)
+    bool piece_bounds = true;        // a model's pieces are culled by their own bounds, not the whole model's (PT_PIECE_BOUNDS=0 off)
 };
 
 struct LightBox {
@@ -289,8 +290,11 @@ private:
         uint32_t previous_model = gpu::kInvalid;
         uint32_t previous_skin = gpu::kInvalid;
         uint64_t skin_hash = 0;  // the pose (skin matrix contents) for the shadow cache: skin_base is only an offset into this frame's list
-        glm::vec3 center{0.0f};
+        glm::vec3 center{0.0f};  // the sphere and the box (half its size) around what is drawn
         float radius = 0.0f;
+        glm::vec3 half{0.0f};
+        glm::vec3 mesh_center{0.0f};  // the sphere around the whole model (the shadow maps, the occluders and the drawing order go by it)
+        float mesh_radius = 0.0f;
         uint8_t hidden_views = 0;
         uint8_t occluded_views = 0;  // camera views (bits as hidden_views) this frame in which a level occluder hides the draw
         bool character_shadow = false;

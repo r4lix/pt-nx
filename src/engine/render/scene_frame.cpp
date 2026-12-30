@@ -295,7 +295,7 @@ static float HalfToFloat(uint16_t bits) {    const uint32_t sign = static_cast<u
 }
 
 bool SceneRenderer::Visible(const Draw& draw, const glm::vec4* planes) const {
-    return !planes || SphereInPlanes(draw.center, draw.radius, planes);
+    return !planes || (SphereInPlanes(draw.center, draw.radius, planes) && BoxInPlanes(draw.center, draw.half, planes));
 }
 
 bool SceneRenderer::Visible(const Draw& draw, const ViewSetup& view) const {
@@ -501,8 +501,20 @@ void SceneRenderer::PrepareFrame(const Camera& camera, const std::vector<DrawIte
             d.skin_hash = skin_hash;
             d.previous_model = previous_model;
             d.previous_skin = previous_skin;
-            d.center = center;
-            d.radius = local_radius * scale;
+            d.center = d.mesh_center = center;
+            d.radius = d.mesh_radius = local_radius * scale;
+            d.half = glm::vec3(d.radius);
+            // A model is often a whole house by material: each piece has bounds of its own. Not when posed (the bones move it out of them) or when
+            // its material waves (mesh.vert).
+            static const bool whole_bounds = std::getenv("PT_PIECE_BOUNDS") != nullptr && std::atoi(std::getenv("PT_PIECE_BOUNDS")) == 0;
+            if (toggles.piece_bounds && !whole_bounds && skin_base == gpu::kInvalid && sub.bounds_min.x <= sub.bounds_max.x &&
+                (textures_->MaterialFlags(d.material) & gpu::kMatNormalWave) == 0) {
+                const glm::vec3 half = (sub.bounds_max - sub.bounds_min) * 0.5f;
+                const glm::mat3 m(item.transform);
+                d.center = glm::vec3(item.transform * glm::vec4((sub.bounds_min + sub.bounds_max) * 0.5f, 1.0f));
+                d.half = glm::abs(m[0]) * half.x + glm::abs(m[1]) * half.y + glm::abs(m[2]) * half.z;
+                d.radius = std::min(glm::length(half) * scale, glm::length(d.half));
+            }
             d.hidden_views = item.hidden_views;
             d.posed_box = posed_box;
             d.posed_lo = posed_lo;
@@ -718,9 +730,10 @@ void SceneRenderer::PrepareFrame(const Camera& camera, const std::vector<DrawIte
         uint32_t occluded_triangles = 0;
         for (Draw& d : draws_) {
             d.occluded_views = 0;
-            const glm::vec3 lo = d.center - glm::vec3(d.radius);
-            const glm::vec3 hi = d.center + glm::vec3(d.radius);
-            if ((d.hidden_views & 1u) == 0 && SphereInPlanes(d.center, d.radius, main_view_.planes)) {
+            // by the whole model's sphere: some occluders are wider than their wall, and a piece of its own would sooner fall wholly behind one
+            const glm::vec3 lo = d.mesh_center - glm::vec3(d.mesh_radius);
+            const glm::vec3 hi = d.mesh_center + glm::vec3(d.mesh_radius);
+            if ((d.hidden_views & 1u) == 0 && Visible(d, main_view_.planes)) {
                 ++in_view;
                 if (cull_main && lightcull::FindOccludingVolume(lo, hi, main_occluders_) >= 0) {
                     d.occluded_views |= 1u;
@@ -1377,9 +1390,9 @@ void SceneRenderer::RecordRayTracing(VkCommandBuffer cmd) {
             }
             if (rt_contact_active_) {
                 bool fitting = false;
-                if (d.radius < 0.5f) {
+                if (d.mesh_radius < 0.5f) {
                     for (const SceneLight* l : light_sources_) {
-                        if (glm::distance(l->position, d.center) < d.radius + 0.02f) {
+                        if (glm::distance(l->position, d.mesh_center) < d.mesh_radius + 0.02f) {
                             fitting = true;
                             break;
                         }
@@ -1545,10 +1558,10 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
         if (!d.sub->shadow || (d.hidden_views & sv.casters) != 0) {
             return false;
         }
-        if (glm::length(d.center - sv.center) > sv.radius + d.radius) {
+        if (glm::length(d.mesh_center - sv.center) > sv.radius + d.mesh_radius) {
             return false;
         }
-        return !(sv.frustum && !SphereInPlanes(d.center, d.radius, sv.planes));
+        return !(sv.frustum && !SphereInPlanes(d.mesh_center, d.mesh_radius, sv.planes));
     };
     // Per view: kept from the last frame, drawn in full, or (a moving caster reaches it) the static casters' depth restored from shadow_static_
     // or drawn and saved there, then the moving casters drawn on top. PT_SHADOW_STATIC=0: moving views are drawn in full every frame, as before.
@@ -1857,10 +1870,10 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
                 if (static const bool no_skin_shadow = std::getenv("PT_SHADOW_NO_SKIN") != nullptr; no_skin_shadow && d.sub->skinned) {
                     continue;
                 }
-                if (glm::length(d.center - sv.center) > sv.radius + d.radius) {
+                if (glm::length(d.mesh_center - sv.center) > sv.radius + d.mesh_radius) {
                     continue;
                 }
-                if (sv.frustum && !SphereInPlanes(d.center, d.radius, sv.planes)) {
+                if (sv.frustum && !SphereInPlanes(d.mesh_center, d.mesh_radius, sv.planes)) {
                     continue;
                 }
                 if (VkRect2D area; partial && which == 2 && !CasterArea(sv, frame_->views[sv.view], d, area)) {
@@ -1976,7 +1989,7 @@ void SceneRenderer::RecordGBuffer(VkCommandBuffer cmd, const ViewSetup& view) {
     // weak ordering: std::sort may then walk past the start of the array and read neighbouring memory. Such draws sort last.
     gbuffer_order_.clear();
     for (const Draw* d : gbuffer_safe_) {
-        float key = glm::distance(d->center, view.eye) - d->radius;
+        float key = glm::distance(d->mesh_center, view.eye) - d->mesh_radius;
         if (!std::isfinite(key)) {
             static uint32_t reported = 0;
             if (reported < 8) {
@@ -1990,7 +2003,9 @@ void SceneRenderer::RecordGBuffer(VkCommandBuffer cmd, const ViewSetup& view) {
         }
         gbuffer_order_.emplace_back(key, d);
     }
-    std::sort(gbuffer_order_.begin(), gbuffer_order_.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    // stable: the pieces of a model, which have the same key, keep their order whatever else is drawn. Where two of them lie on top of each other
+    // the later one shows, and that must not change with the view.
+    std::stable_sort(gbuffer_order_.begin(), gbuffer_order_.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     for (size_t i = 0; i < gbuffer_order_.size(); ++i) {
         gbuffer_safe_[i] = gbuffer_order_[i].second;
     }
