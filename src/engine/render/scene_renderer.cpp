@@ -192,6 +192,11 @@ bool SceneRenderer::Init(Renderer& renderer, TextureManager& textures) {
         vkCreateQueryPool(device_, &query, nullptr, &slot.queries);
         query.queryCount = 4;
         vkCreateQueryPool(device_, &query, nullptr, &slot.upscale_queries);
+        query.queryType = VK_QUERY_TYPE_OCCLUSION;
+        query.queryCount = kMirrorQueries;
+        if (vkCreateQueryPool(device_, &query, nullptr, &slot.mirror_queries) != VK_SUCCESS) {
+            slot.mirror_queries = VK_NULL_HANDLE;  // the reflection is then drawn whenever the mirror is in front of the camera
+        }
     }
     frame_ = new gpu::FrameData();
     CreateBuiltinResources();
@@ -715,6 +720,7 @@ void SceneRenderer::Shutdown() {
         ctx.DestroyBuffer(slot.luminance);
         vkDestroyQueryPool(device_, slot.queries, nullptr);
         vkDestroyQueryPool(device_, slot.upscale_queries, nullptr);
+        vkDestroyQueryPool(device_, slot.mirror_queries, nullptr);
     }
     vkDestroyPipelineLayout(device_, layout_, nullptr);
     vkDestroyDescriptorPool(device_, pool_, nullptr);

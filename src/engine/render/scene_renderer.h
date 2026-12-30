@@ -148,7 +148,10 @@ struct RenderToggles {
     bool model_occlusion = true;     // models hidden behind the level's occluders are not drawn in camera views (PT_MODEL_OCCLUSION=0 off)
     bool light_subgroup = true;      // the half-resolution lights skip, per subgroup of pixels, those that cannot reach them (PT_LIGHT_CULL=0 off)
     bool shadow_partial = true;      // shadow maps: lights keep their tiles, only what moving casters touched is put back (PT_SHADOW_PARTIAL=0 off)
+    bool mirror_sight = true;        // the mirror's reflection is not drawn while something hides the whole mirror (PT_MIRROR_SIGHT=0 off)
+    bool mirror_shadows = true;      // the reflection takes its shadow maps from the main view's where it can (PT_MIRROR_SHADOWS=0 off)
     bool piece_bounds = true;        // a model's pieces are culled by their own bounds, not the whole model's (PT_PIECE_BOUNDS=0 off)
+    bool mirror_crop = true;         // the reflection is drawn only inside the mirror's outline (PT_MIRROR_CROP=0 off)
 };
 
 struct LightBox {
@@ -263,6 +266,14 @@ public:
     void SetVrEye(int eye) { vr_eye_ = eye; }
 
 private:
+    // whether any pixel of a mirror was on screen when its occlusion queries last came back, and from where it was looked at
+    struct MirrorSight {
+        const GpuMesh* mesh = nullptr;
+        glm::mat4 transform{1.0f};
+        glm::vec3 eye{0.0f};
+        bool visible = true;
+    };
+
     struct FrameSlot {
         vk::Buffer frame_data;
         vk::Buffer light_eval;  // uniform copy of the first 128 bytes of every gpu::Light (what the one-pass light shader needs per light)
@@ -272,6 +283,9 @@ private:
         VkDescriptorSet post_set = VK_NULL_HANDLE;
         VkQueryPool queries = VK_NULL_HANDLE;
         VkQueryPool upscale_queries = VK_NULL_HANDLE;
+        VkQueryPool mirror_queries = VK_NULL_HANDLE;  // occlusion queries around the mirror's draws in the main view (RecordForward)
+        uint32_t mirror_asked = 0;                    // how many of them the slot's last frame used, for the mirror in mirror_from
+        MirrorSight mirror_from;
         bool upscale_timed = false;
         uint32_t luminance_groups = 0;
         float exposure_used = 1.0f;
@@ -298,6 +312,7 @@ private:
         uint8_t hidden_views = 0;
         uint8_t occluded_views = 0;  // camera views (bits as hidden_views) this frame in which a level occluder hides the draw
         bool character_shadow = false;
+        bool mirror_glass = false;  // one of the scene's mirrors, which its own reflection leaves out
         // moving draws: the box around the drawn vertices, far smaller than center and radius (posed_box false: not known)
         bool posed_box = false;
         glm::vec3 posed_lo{0.0f};
@@ -327,6 +342,7 @@ private:
         float bias_constant = 0.0f;
         float bias_slope = 0.0f;
         VkCullModeFlags cull = VK_CULL_MODE_FRONT_BIT;
+        int base = -1;  // a mirror view's map that is the main view's plus the casters only the mirror shows: the index of the main view's
     };
 
     struct ViewSetup {
@@ -338,9 +354,15 @@ private:
         glm::vec3 eye{0.0f};
         uint8_t view_bit = 1;
         VkExtent2D area{0, 0};
+        VkRect2D crop{};  // the only part of the area that is drawn (0x0: all of it), in steps of 8 pixels
+        glm::vec4 crop_planes[6]{};  // with a crop: its frustum
     };
 
     VkExtent2D ViewArea(const ViewSetup& view) const { return view.area.width > 0 ? view.area : extent_; }
+    static void CropToView(VkCommandBuffer cmd, const ViewSetup& view, uint32_t divisor);  // after BeginPass: ViewSetup::crop as the scissor
+    static VkRect2D MirrorOutline(const SceneMirror& mirror, const glm::mat4& view_projection, uint32_t size);
+    bool MirrorHidden(const SceneMirror& mirror, const glm::vec3& eye) const;
+    void ReadMirrorSight(FrameSlot& slot);
     bool CreatePipelines();
     void DestroyPipelines();
     bool CreateDescriptors();
@@ -428,6 +450,7 @@ private:
 
     static constexpr uint32_t kTimestamps = 15;  // 12-14: inside the main view's lighting pass (see RecordLighting)
     static constexpr uint32_t kReflectMapSize = 512;
+    static constexpr uint32_t kMirrorQueries = 4;
     static constexpr float kCameraCutDistance = 3.0f;
 
     Renderer* renderer_ = nullptr;
@@ -463,6 +486,14 @@ private:
         uint64_t seen_hash = 0;   // the hash of the last frame that had the tile: a light that is still changing is not worth saving
         uint64_t atlas_hash = 0;  // whose static casters the atlas tile holds now ...
         VkRect2D dirty{};         // ... and the part of it moving casters were drawn into since: all a restore has to copy back
+        uint32_t version = 0;     // counts the times something was drawn into the tile
+        // the tile of a ShadowView with a base: a copy of the tile at copied_from as that was at copied_version, with the casters only the mirror
+        // shows drawn on top, inside copied_dirty (copied_hash: those of them that do not move)
+        bool copied = false;
+        VkOffset2D copied_from{};
+        uint32_t copied_version = 0;
+        uint64_t copied_hash = 0;
+        VkRect2D copied_dirty{};
     };
     std::vector<ShadowTile> shadow_tiles_;  // RecordShadows: per atlas tile cache
     // the light that last had each atlas tile (PlaceShadowTiles)
@@ -705,6 +736,8 @@ private:
     };
     MirrorStale mirror_stale_;
     bool mirror_stale_active_ = false;
+    bool mirror_in_front_ = false;  // a mirror is near enough and in the main view's frustum this frame, hidden or not
+    MirrorSight mirror_sight_;
     const SceneLighting* lighting_ = nullptr;
     SceneLighting fallback_;
     Camera camera_;

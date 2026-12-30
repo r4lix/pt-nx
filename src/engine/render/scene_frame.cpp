@@ -299,7 +299,70 @@ bool SceneRenderer::Visible(const Draw& draw, const glm::vec4* planes) const {
 }
 
 bool SceneRenderer::Visible(const Draw& draw, const ViewSetup& view) const {
-    return ((draw.hidden_views | draw.occluded_views) & view.view_bit) == 0 && Visible(draw, view.planes);
+    return ((draw.hidden_views | draw.occluded_views) & view.view_bit) == 0 && Visible(draw, view.planes) &&
+           (view.crop.extent.width == 0 || Visible(draw, view.crop_planes));
+}
+
+void SceneRenderer::CropToView(VkCommandBuffer cmd, const ViewSetup& view, uint32_t divisor) {
+    if (view.crop.extent.width == 0 || view.crop.extent.height == 0) {
+        return;
+    }
+    const VkRect2D area{{view.crop.offset.x / static_cast<int32_t>(divisor), view.crop.offset.y / static_cast<int32_t>(divisor)},
+                        {(view.crop.extent.width + divisor - 1) / divisor, (view.crop.extent.height + divisor - 1) / divisor}};
+    vkCmdSetScissor(cmd, 0, 1, &area);
+}
+
+// The part of the mirror's square capture that forward.frag can read for the mirror: the box around its corners, plus what the passes in between
+// read around a pixel (light_resolve.frag: up to 7 pixels away, the next block of the quarter-size probes; the filtered fetch: 1), out to steps
+// of 8 pixels, which the half and quarter-size passes share. 0x0 when a corner is not in front of the capture's eye.
+VkRect2D SceneRenderer::MirrorOutline(const SceneMirror& mirror, const glm::mat4& view_projection, uint32_t size) {
+    glm::vec2 lo(1.0e30f);
+    glm::vec2 hi(-1.0e30f);
+    const glm::mat4 to_clip = view_projection * mirror.transform;
+    for (int corner = 0; corner < 8; ++corner) {
+        const glm::vec3 local((corner & 1) ? mirror.mesh->bounds_max.x : mirror.mesh->bounds_min.x,
+                              (corner & 2) ? mirror.mesh->bounds_max.y : mirror.mesh->bounds_min.y,
+                              (corner & 4) ? mirror.mesh->bounds_max.z : mirror.mesh->bounds_min.z);
+        const glm::vec4 clip = to_clip * glm::vec4(local, 1.0f);
+        if (!(clip.w > 1.0e-4f)) {
+            return VkRect2D{};
+        }
+        const glm::vec2 pixel = (glm::vec2(clip.x, clip.y) / clip.w * 0.5f + 0.5f) * static_cast<float>(size);
+        lo = glm::min(lo, pixel);
+        hi = glm::max(hi, pixel);
+    }
+    constexpr float kReach = 10.0f;
+    const float limit = static_cast<float>(size);
+    const auto down = [&](float v) { return static_cast<int32_t>(std::clamp(v - kReach, 0.0f, limit)) / 8 * 8; };
+    const auto up = [&](float v) { return std::min((static_cast<int32_t>(std::ceil(std::clamp(v + kReach, 0.0f, limit))) + 7) / 8 * 8, static_cast<int32_t>(size)); };
+    const VkOffset2D from{down(lo.x), down(lo.y)};
+    const VkOffset2D to{up(hi.x), up(hi.y)};
+    if (to.x <= from.x || to.y <= from.y) {
+        return VkRect2D{};
+    }
+    return VkRect2D{from, {static_cast<uint32_t>(to.x - from.x), static_cast<uint32_t>(to.y - from.y)}};
+}
+
+// The mirror is drawn under occlusion queries (RecordForward). When none of its pixels was on screen two frames ago (a closed door, a wall), its
+// reflection, the costly part, is left out: the mirror shows its last capture, as it does when the scripts stop the captures. The answer holds
+// around the place it was asked from, so looking away and back does not start a new capture, and walking into the room does.
+bool SceneRenderer::MirrorHidden(const SceneMirror& mirror, const glm::vec3& eye) const {
+    static const bool off = std::getenv("PT_MIRROR_SIGHT") != nullptr && std::atoi(std::getenv("PT_MIRROR_SIGHT")) == 0;
+    return toggles.mirror_sight && !off && !mirror_sight_.visible && mirror_sight_.mesh == mirror.mesh && mirror_sight_.transform == mirror.transform &&
+           glm::distance(mirror_sight_.eye, eye) < 1.0f && mirror_stale_.valid && mirror_stale_.mesh == mirror.mesh &&
+           mirror_stale_.transform == mirror.transform;
+}
+
+void SceneRenderer::ReadMirrorSight(FrameSlot& slot) {
+    if (slot.mirror_asked == 0) {
+        return;
+    }
+    uint64_t samples[kMirrorQueries] = {};
+    const VkResult result = vkGetQueryPoolResults(device_, slot.mirror_queries, 0, slot.mirror_asked, sizeof(samples), samples, sizeof(uint64_t),
+                                                  VK_QUERY_RESULT_64_BIT);
+    mirror_sight_ = slot.mirror_from;
+    mirror_sight_.visible = result != VK_SUCCESS || std::any_of(std::begin(samples), std::end(samples), [](uint64_t s) { return s != 0; });
+    slot.mirror_asked = 0;
 }
 
 void SceneRenderer::PrepareFrame(const Camera& camera, const std::vector<DrawItem>& items, const SceneLighting& lighting) {
@@ -538,6 +601,7 @@ void SceneRenderer::PrepareFrame(const Camera& camera, const std::vector<DrawIte
             for (const SceneMirror& mirror : lighting.mirrors) {
                 if (d.mesh == mirror.mesh && d.transform == mirror.transform) {
                     d.hidden_views |= 2u;
+                    d.mirror_glass = true;
                 }
             }
         }
@@ -545,6 +609,7 @@ void SceneRenderer::PrepareFrame(const Camera& camera, const std::vector<DrawIte
 
     mirror_active_ = false;
     mirror_stale_active_ = false;
+    mirror_in_front_ = false;
     mirror_temporal_enabled_ = up_.enabled && !std::getenv("PT_MIRROR_TEMPORAL_OFF");
     mirrors_.clear();
     static const bool trace_active = std::getenv("PT_MIRROR_TRACE") != nullptr;
@@ -602,6 +667,10 @@ void SceneRenderer::PrepareFrame(const Camera& camera, const std::vector<DrawIte
             if (distance > 12.0f || !SphereInPlanes(center, radius, main_view_.planes) || facing < 0.01f) {
                 continue;
             }
+            mirror_in_front_ = true;
+            if (MirrorHidden(mirror, camera.position)) {
+                continue;
+            }
             const glm::vec3 origin = glm::vec3(mirror.transform[3]);
             const float side = glm::dot(normal, camera.position - origin);
             glm::vec3 eye = camera.position - 2.0f * side * normal;
@@ -648,6 +717,22 @@ void SceneRenderer::PrepareFrame(const Camera& camera, const std::vector<DrawIte
             }
             capture.projection_param.z = eye_distance;
             mirror_view_.area = VkExtent2D{size, size};
+            static const bool crop_off = std::getenv("PT_MIRROR_CROP") != nullptr && std::atoi(std::getenv("PT_MIRROR_CROP")) == 0;
+            if (toggles.mirror_crop && !crop_off && !mirror_temporal_enabled_) {
+                mirror_view_.crop = MirrorOutline(mirror, mirror_current_view_projection_, size);
+                const VkRect2D& crop = mirror_view_.crop;
+                if (crop.extent.width != 0) {
+                    const float side = static_cast<float>(size);
+                    const glm::vec2 lo = glm::vec2(static_cast<float>(crop.offset.x), static_cast<float>(crop.offset.y)) * 2.0f / side - 1.0f;
+                    const glm::vec2 span = glm::vec2(static_cast<float>(crop.extent.width), static_cast<float>(crop.extent.height)) * 2.0f / side;
+                    glm::mat4 fit(1.0f);  // the crop to the whole of clip space
+                    fit[0][0] = 2.0f / span.x;
+                    fit[1][1] = 2.0f / span.y;
+                    fit[3][0] = -1.0f - lo.x * fit[0][0];
+                    fit[3][1] = -1.0f - lo.y * fit[1][1];
+                    ExtractPlanes(fit * mirror_current_view_projection_, mirror_view_.crop_planes);
+                }
+            }
             mirror_view_.view_bit = 2;
             mirror_view_.view = capture_view;
             mirror_view_.projection = capture_projection;
@@ -1108,11 +1193,40 @@ void SceneRenderer::BuildShadowViews(const SceneLighting& lighting, const glm::v
         light_shadow_views_[c.light] |= 1;
         previous_shadowed_.insert(light_sources_[c.light]->name);
     }
+    // The mirror's lights had shadow maps of their own, drawn from scratch, because the two views do not show the same casters (the player's body
+    // is only in the mirror). Most of it is the same picture twice: a light that is shadowed in the main view too, and that no such caster
+    // reaches, now uses the main view's map in the mirror as well; one that only casters of the mirror reach gets a copy of the main view's
+    // map with those drawn on top (ShadowView::base). A caster only the main view shows cannot be taken out of a copy: a map of its own again.
+    // The mirror itself does not count: its shadow falls on what is behind it, which its reflection never shows.
+    static const bool own_maps = std::getenv("PT_MIRROR_SHADOWS") != nullptr && std::atoi(std::getenv("PT_MIRROR_SHADOWS")) == 0;
+    const bool share_maps = toggles.mirror_shadows && !own_maps && !rt_active_;
+    const auto one_view_casters = [&](uint32_t light) {  // bit 0: a caster hidden from the main view reaches the light, bit 1: from the mirror
+        const SceneLight& l = *light_sources_[light];
+        uint32_t found = 0;
+        for (const Draw& d : draws_) {
+            const uint32_t hidden = d.hidden_views & 3u;
+            if (d.sub->shadow && !d.mirror_glass && (hidden == 1u || hidden == 2u) && glm::length(d.mesh_center - l.position) <= l.outer_range + d.mesh_radius) {
+                found |= hidden;
+            }
+        }
+        return found;
+    };
+    std::vector<std::pair<uint32_t, uint32_t>> copies;  // the mirror's copy of a light, and the light
     if (mirror_active_) {
         const auto mirror_candidates = select(mirror_view_, 2, 4);
         for (Candidate c : mirror_candidates) {
-            if (light_upload_count_ >= gpu::kMaxLights) break;
             const uint32_t original = c.light;
+            if (share_maps && (light_shadow_views_[original] & 1u) != 0) {
+                const uint32_t only = one_view_casters(original);
+                if (only == 0) {
+                    mirror_shadow_lights_[original] = original;
+                    continue;
+                }
+                if (only == 1u) {
+                    copies.emplace_back(light_upload_count_, original);
+                }
+            }
+            if (light_upload_count_ >= gpu::kMaxLights) break;
             const uint32_t copy = light_upload_count_++;
             frame_->lights[copy] = frame_->lights[original];
             mirror_shadow_lights_[original] = copy;
@@ -1267,6 +1381,55 @@ void SceneRenderer::BuildShadowViews(const SceneLighting& lighting, const glm::v
             g.shadow_rect = glm::vec4(tx * tile_uv, ty * tile_uv, 2.0f * tile_uv, tile_uv);
         }
         g.info.x = static_cast<int>(tx + ty * kShadowTiles);
+    }
+    for (ShadowView& sv : shadow_views_) {
+        const auto copy = std::find_if(copies.begin(), copies.end(), [&](const auto& pair) { return pair.first == sv.light; });
+        for (size_t k = 0; copy != copies.end() && k < shadow_views_.size(); ++k) {
+            if (shadow_views_[k].light == copy->second && shadow_views_[k].cull == sv.cull) {  // the two halves of a point light differ in cull
+                sv.base = static_cast<int>(k);
+                break;
+            }
+        }
+    }
+    // With the views at hand it can be told exactly: a copy that no caster of its own reaches in any of its views is the main view's map, used as it is.
+    bool dropped = false;
+    std::vector<bool> drop(shadow_views_.size(), false);
+    for (const auto& [copy, original] : copies) {
+        bool needed = false;
+        bool made = false;
+        for (const ShadowView& sv : shadow_views_) {
+            if (sv.light != copy) {
+                continue;
+            }
+            made = true;
+            needed = needed || sv.base < 0 || std::any_of(draws_.begin(), draws_.end(), [&](const Draw& d) {
+                VkRect2D area;
+                return d.sub->shadow && (d.hidden_views & 3u) == 1u && glm::length(d.mesh_center - sv.center) <= sv.radius + d.mesh_radius &&
+                       !(sv.frustum && !SphereInPlanes(d.mesh_center, d.mesh_radius, sv.planes)) && CasterArea(sv, frame_->views[sv.view], d, area);
+            });
+        }
+        if (!made || needed) {
+            continue;
+        }
+        mirror_shadow_lights_[original] = original;
+        for (size_t k = 0; k < shadow_views_.size(); ++k) {
+            drop[k] = drop[k] || shadow_views_[k].light == copy;
+        }
+        dropped = true;
+    }
+    if (dropped) {
+        std::vector<ShadowView> kept;
+        std::vector<int> place(shadow_views_.size(), -1);
+        for (size_t k = 0; k < shadow_views_.size(); ++k) {
+            if (!drop[k]) {
+                place[k] = static_cast<int>(kept.size());
+                kept.push_back(shadow_views_[k]);
+            }
+        }
+        for (ShadowView& sv : kept) {
+            sv.base = sv.base >= 0 ? place[static_cast<size_t>(sv.base)] : -1;
+        }
+        shadow_views_ = std::move(kept);
     }
 }
 
@@ -1568,7 +1731,7 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
     // Partial updates (PartialShadows): a restore copies back only the part of the tile that moving casters were drawn into since the static
     // casters were last whole there. Copying whole 1024x1024 tiles cost up to 2.3 ms a frame in the hallway (Switch Lite, GPU 921 MHz).
     const bool partial = PartialShadows();
-    enum : uint8_t { kKeep, kFull, kSave, kRestore };
+    enum : uint8_t { kKeep, kFull, kSave, kRestore, kCopy };  // kCopy: a view with a base, see below
     std::vector<uint8_t> mode(shadow_views_.size(), kFull);
     std::vector<VkRect2D> copy_back(shadow_views_.size());  // kRestore: what to copy from shadow_static_
     const auto unite = [](VkRect2D& into, const VkRect2D& r) {
@@ -1606,6 +1769,9 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
         redrawn = 0;
         for (size_t i = 0; i < shadow_views_.size(); ++i) {
             const ShadowView& sv = shadow_views_[i];
+            if (sv.base >= 0) {
+                continue;  // after this loop
+            }
             uint64_t hash = 1469598103934665603ull;
             const auto mix = [&hash](const void* data, size_t bytes) {
                 const uint8_t* p = static_cast<const uint8_t*>(data);
@@ -1728,6 +1894,8 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
             if (mode[i] != kKeep) {
                 tile->atlas_hash = hash;
                 tile->dirty = !moving ? VkRect2D{} : mode[i] == kFull ? sv.rect : touched;
+                ++tile->version;
+                tile->copied = false;
                 ++redrawn;
                 restored += mode[i] == kRestore ? 1u : 0u;
                 // a differently sized tile over the same atlas area no longer holds what its hash says
@@ -1736,6 +1904,8 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
                         other.valid = false;
                         other.atlas_hash = 0;
                         other.static_valid = other.static_valid && mode[i] != kSave;
+                        other.copied = false;
+                        ++other.version;
                     }
                 }
             }
@@ -1821,6 +1991,105 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
             }
         }
     }
+    // Views with a base (BuildShadowViews): the main view's map of the same light, copied, then the casters only the mirror shows. What the tile
+    // still holds from the last frame stays: only the part of the main view's map that changes this frame and the part those casters were drawn
+    // into are copied again.
+    if (shadow_cache) {
+        const auto empty = [](const VkRect2D& r) { return r.extent.width == 0 || r.extent.height == 0; };
+        const auto tile_at = [&](const VkRect2D& rect) {
+            for (size_t k = 0; k < shadow_tiles_.size(); ++k) {
+                const VkRect2D& r = shadow_tiles_[k].rect;
+                if (r.offset.x == rect.offset.x && r.offset.y == rect.offset.y && r.extent.width == rect.extent.width && r.extent.height == rect.extent.height) {
+                    return k;
+                }
+            }
+            shadow_tiles_.push_back({rect, 0, false});
+            return shadow_tiles_.size() - 1;
+        };
+        for (size_t i = 0; i < shadow_views_.size(); ++i) {
+            const ShadowView& sv = shadow_views_[i];
+            if (sv.base < 0) {
+                continue;
+            }
+            const size_t base = static_cast<size_t>(sv.base);
+            const ShadowView& from = shadow_views_[base];
+            const size_t from_index = tile_at(from.rect);
+            ShadowTile& tile = shadow_tiles_[tile_at(sv.rect)];
+            const ShadowTile& source = shadow_tiles_[from_index];
+            const auto here = [&](VkRect2D r) {  // from the main view's tile to this one
+                r.offset = {r.offset.x - from.rect.offset.x + sv.rect.offset.x, r.offset.y - from.rect.offset.y + sv.rect.offset.y};
+                return r;
+            };
+            VkRect2D changed{};  // of the main view's tile, this frame
+            if (mode[base] == kRestore) {
+                changed = copy_back[base];
+                if (!empty(source.dirty)) {
+                    unite(changed, source.dirty);
+                }
+            } else if (mode[base] != kKeep) {
+                changed = from.rect;
+            }
+            uint64_t still = 1469598103934665603ull;
+            const auto mix = [&still](const void* data, size_t bytes) {
+                const uint8_t* p = static_cast<const uint8_t*>(data);
+                for (size_t k = 0; k < bytes; ++k) {
+                    still = (still ^ p[k]) * 1099511628211ull;
+                }
+            };
+            bool moving = false;
+            VkRect2D touched{};
+            for (const Draw& d : draws_) {
+                if ((d.hidden_views & 1u) == 0 || !casts_into(sv, d)) {
+                    continue;
+                }
+                VkRect2D area = sv.rect;
+                if (partial && !CasterArea(sv, frame_->views[sv.view], d, area)) {
+                    continue;
+                }
+                unite(touched, area);
+                if (d.previous_model != gpu::kInvalid) {
+                    moving = true;
+                    continue;
+                }
+                mix(&d.mesh, sizeof(d.mesh));
+                mix(&d.sub, sizeof(d.sub));
+                mix(&d.transform, sizeof(d.transform));
+                mix(&d.skin_hash, sizeof(d.skin_hash));
+            }
+            const uint32_t before = source.version - (mode[base] != kKeep ? 1u : 0u);
+            const bool follows = tile.copied && tile.copied_from.x == from.rect.offset.x && tile.copied_from.y == from.rect.offset.y && tile.copied_version == before;
+            if (follows && empty(changed) && !moving && tile.copied_hash == still) {
+                mode[i] = kKeep;
+                continue;
+            }
+            mode[i] = kCopy;
+            copy_back[i] = sv.rect;
+            if (follows) {
+                copy_back[i] = empty(changed) ? VkRect2D{} : here(changed);
+                if (!empty(tile.copied_dirty)) {
+                    unite(copy_back[i], tile.copied_dirty);
+                }
+            }
+            tile.copied = true;
+            tile.copied_from = from.rect.offset;
+            tile.copied_version = source.version;
+            tile.copied_hash = still;
+            tile.copied_dirty = touched;
+            tile.valid = false;
+            tile.hash = tile.seen_hash = tile.atlas_hash = 0;
+            ++tile.version;
+            ++redrawn;
+            ++restored;
+            for (ShadowTile& other : shadow_tiles_) {
+                if (&other != &tile && overlap(other.rect, sv.rect)) {
+                    other.valid = false;
+                    other.atlas_hash = 0;
+                    other.copied = false;
+                    ++other.version;
+                }
+            }
+        }
+    }
     shadow_moving_count_ = static_cast<uint32_t>(moving_meshes.size());
     for (size_t k = 0; k < moving_meshes.size() && k < 6; ++k) {
         shadow_moving_ += (k ? ", " : " (") + moving_meshes[k]->name;
@@ -1844,7 +2113,7 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
     const bool use_split = split_shadow && shadow_depth_only_ != VK_NULL_HANDLE;
     uint32_t shadow_draw_count = 0;
     uint32_t shadow_triangle_count = 0;
-    // which: 0 every caster, 1 the static ones, 2 the moving ones
+    // which: 0 every caster, 1 the static ones, 2 the moving ones, 3 those the main view does not show
     const auto draw_view = [&](const ShadowView& sv, int which) {
         SetViewport(cmd, sv.rect);
         vkCmdSetDepthBias(cmd, sv.bias_constant, 0.0f, sv.bias_slope);
@@ -1855,7 +2124,7 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
                 if (!d.sub->shadow || (d.hidden_views & casters) != 0) {
                     continue;
                 }
-                if (which != 0 && (d.previous_model != gpu::kInvalid) != (which == 2)) {
+                if (which == 3 ? (d.hidden_views & 1u) == 0 : which != 0 && (d.previous_model != gpu::kInvalid) != (which == 2)) {
                     continue;
                 }
                 if (use_split && ((textures_->MaterialFlags(d.material) & gpu::kMatAlphaTest) != 0) != (stage == 1)) {
@@ -1876,7 +2145,7 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
                 if (sv.frustum && !SphereInPlanes(d.mesh_center, d.mesh_radius, sv.planes)) {
                     continue;
                 }
-                if (VkRect2D area; partial && which == 2 && !CasterArea(sv, frame_->views[sv.view], d, area)) {
+                if (VkRect2D area; partial && which >= 2 && !CasterArea(sv, frame_->views[sv.view], d, area)) {
                     continue;
                 }
                 DrawMesh(cmd, d, sv.view, 0, false, false, nullptr, sv.cull, true);
@@ -1953,6 +2222,37 @@ void SceneRenderer::RecordShadows(VkCommandBuffer cmd) {
         }
         vkCmdEndRendering(cmd);
     }
+    if (std::find(mode.begin(), mode.end(), kCopy) != mode.end()) {
+        std::vector<VkImageCopy> regions;
+        for (size_t i = 0; i < shadow_views_.size(); ++i) {
+            const VkRect2D& r = copy_back[i];
+            if (mode[i] != kCopy || r.extent.width == 0 || r.extent.height == 0) {
+                continue;
+            }
+            const VkOffset2D& to = shadow_views_[i].rect.offset;
+            const VkOffset2D& from = shadow_views_[static_cast<size_t>(shadow_views_[i].base)].rect.offset;
+            VkImageCopy region{};
+            region.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+            region.dstSubresource = region.srcSubresource;
+            region.srcOffset = {r.offset.x - to.x + from.x, r.offset.y - to.y + from.y, 0};
+            region.dstOffset = {r.offset.x, r.offset.y, 0};
+            region.extent = {r.extent.width, r.extent.height, 1};
+            regions.push_back(region);
+        }
+        if (!regions.empty()) {
+            UseTargets(cmd, {{&shadow_, VK_IMAGE_LAYOUT_GENERAL}});
+            vkCmdCopyImage(cmd, shadow_.image.image, VK_IMAGE_LAYOUT_GENERAL, shadow_.image.image, VK_IMAGE_LAYOUT_GENERAL,
+                           static_cast<uint32_t>(regions.size()), regions.data());
+            UseTargets(cmd, {{&shadow_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL}});
+        }
+        BeginPass(cmd, {shadow_.Extent().width, rows}, {}, &shadow_, false, false);
+        for (size_t i = 0; i < shadow_views_.size(); ++i) {
+            if (mode[i] == kCopy) {
+                draw_view(shadow_views_[i], 3);
+            }
+        }
+        vkCmdEndRendering(cmd);
+    }
     stats_.shadow_draws = shadow_draw_count;
     stats_.shadow_triangles = shadow_triangle_count;
     UseTargets(cmd, {{&shadow_, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL}});
@@ -1964,6 +2264,7 @@ void SceneRenderer::RecordGBuffer(VkCommandBuffer cmd, const ViewSetup& view) {
                      {&material_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
                      {&depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL}});
     BeginPass(cmd, ViewArea(view), {{&albedo_, true, {}}, {&normal_, true, {}}, {&material_, true, {}}}, &depth_, false, true);
+    CropToView(cmd, view, 1);
     uint32_t debug_flags = 0;
     if (debug_view == DebugView::UV0) {
         debug_flags = 2;
@@ -2224,7 +2525,8 @@ void SceneRenderer::RecordLighting(VkCommandBuffer cmd, const ViewSetup& view) {
             if (cull_probes) {
                 const glm::mat3 b(p.box_world);
                 const float radius = glm::length(glm::abs(b[0]) + glm::abs(b[1]) + glm::abs(b[2])) * 1.02f + 0.05f;
-                if (!SphereInPlanes(glm::vec3(p.box_world[3]), radius, view.planes)) {
+                if (!SphereInPlanes(glm::vec3(p.box_world[3]), radius, view.planes) ||
+                    (view.crop.extent.width != 0 && !SphereInPlanes(glm::vec3(p.box_world[3]), radius, view.crop_planes))) {
                     continue;
                 }
             }
@@ -2272,6 +2574,7 @@ void SceneRenderer::RecordLighting(VkCommandBuffer cmd, const ViewSetup& view) {
         VkClearColorValue transmittance{};
         transmittance.float32[3] = 1.0f;
         BeginPass(cmd, acc_area, {{&probe_acc_, true, transmittance}});
+        CropToView(cmd, view, probe_divisor);
         draw_probes(quarter_probes ? 2u : (shrink ? 1u : 0u));
         vkCmdEndRendering(cmd);
         UseTargets(cmd, {{&probe_acc_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
@@ -2457,6 +2760,7 @@ void SceneRenderer::RecordLighting(VkCommandBuffer cmd, const ViewSetup& view) {
                          {&light_half_[0], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
                          {&light_half_[1], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}});
         BeginPass(cmd, half_area, {{&light_half_[0], true, {}}, {&light_half_[1], true, {}}});
+        CropToView(cmd, view, 2);
         static const bool tile_cull = std::getenv("PT_LIGHT_TILES") != nullptr && std::atoi(std::getenv("PT_LIGHT_TILES")) != 0;  // opt-in: only ~3% in the heavy hallway
         VkPipeline full_pipeline = light_all_half_;
         VkPipeline lean_pipeline = light_all_half_lean_;
@@ -2493,6 +2797,7 @@ void SceneRenderer::RecordLighting(VkCommandBuffer cmd, const ViewSetup& view) {
                      {&diffuse_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
                      {&specular_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}});
     BeginPass(cmd, area, {{&diffuse_, true, {}}, {&specular_, true, {}}}, &depth_, true, false);
+    CropToView(cmd, view, 1);
     if (half_lights) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, light_resolve_);
         gpu::PassPush push;
@@ -2777,6 +3082,7 @@ void SceneRenderer::RecordForward(VkCommandBuffer cmd, const ViewSetup& view, Re
         }
         uint32_t flags = main_view ? 0x80u : 0u;
         glm::vec4 aux[2]{};
+        bool ask = false;
         if (d.sub->kind == gpu::kKindGlass) {
             flags |= ForwardLights(d, aux, view.view_bit) << 8;
         }
@@ -2790,6 +3096,11 @@ void SceneRenderer::RecordForward(VkCommandBuffer cmd, const ViewSetup& view, Re
                     continue;
                 }
                 flags |= 1u;
+                FrameSlot& slot = slots_[renderer_->FrameIndex()];
+                ask = slot.mirror_queries != VK_NULL_HANDLE && slot.mirror_asked < kMirrorQueries;
+                if (ask) {
+                    slot.mirror_from = {d.mesh, d.transform, view.eye, true};
+                }
             }
             flags |= MirrorLights(d, aux) << 8;
             static const int mirror_dirt = [] {
@@ -2818,6 +3129,13 @@ void SceneRenderer::RecordForward(VkCommandBuffer cmd, const ViewSetup& view, Re
                         main_view ? "main" : "capture", d.mesh->name, flags, block, aux[0].x, aux[0].y, aux[0].z, std::bit_cast<uint32_t>(aux[0].w),
                         aux[1].x, aux[1].y, aux[1].z, aux[1].w);
             }
+        }
+        if (ask) {
+            FrameSlot& slot = slots_[renderer_->FrameIndex()];
+            vkCmdBeginQuery(cmd, slot.mirror_queries, slot.mirror_asked, 0);
+            DrawMesh(cmd, d, view.index, flags, view.mirrored, false, aux);
+            vkCmdEndQuery(cmd, slot.mirror_queries, slot.mirror_asked++);
+            continue;
         }
         DrawMesh(cmd, d, view.index, flags, view.mirrored, false, aux);
     }
@@ -3196,6 +3514,7 @@ void SceneRenderer::RecordView(VkCommandBuffer cmd, const ViewSetup& view, Rende
         UseTargets(cmd, {{&mirror_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
     }
     BeginPass(cmd, ViewArea(view), {{&output, false, {}}}, &depth_, true, false);
+    CropToView(cmd, view, 1);
     gpu::PassPush push;
     push.ids = glm::uvec4(view.index, occlusion ? 1u : 0u, 0, 0);
     const TppAtmosphereSettings& tpp = lighting_->tpp;
@@ -3223,6 +3542,7 @@ void SceneRenderer::RecordView(VkCommandBuffer cmd, const ViewSetup& view, Rende
     }
     UseTargets(cmd, {{&depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL}});
     BeginPass(cmd, ViewArea(view), {{&output, false, {}}}, &depth_, false, false);
+    CropToView(cmd, view, 1);
     RecordForward(cmd, view, output);
     vkCmdEndRendering(cmd);
     if (main_view && dump_requested_ && &output == &hdr_) {
@@ -3410,6 +3730,7 @@ void SceneRenderer::Render(const Camera& camera, const std::vector<DrawItem>& it
     rt_ao_ready_ = false;
     UpdateDominantLight(camera, *lighting_, timed_ ? pending_time_ : dt);
     pending_time_ = 0.0f;
+    ReadMirrorSight(slot);
     PrepareFrame(camera, items, *lighting_);
     SetTppFog(lighting_->tpp);
     UploadFrame(slot);
@@ -3418,6 +3739,9 @@ void SceneRenderer::Render(const Camera& camera, const std::vector<DrawItem>& it
     }
     VkCommandBuffer cmd = renderer_->Cmd();
     vkCmdResetQueryPool(cmd, slot.queries, 0, kTimestamps);
+    if (slot.mirror_queries) {
+        vkCmdResetQueryPool(cmd, slot.mirror_queries, 0, kMirrorQueries);
+    }
     if (up_.enabled) {
         vkCmdResetQueryPool(cmd, slot.upscale_queries, 0, 4);
     }
@@ -3510,6 +3834,11 @@ void SceneRenderer::Render(const Camera& camera, const std::vector<DrawItem>& it
     }
     Stamp(cmd, 2);
     RecordView(cmd, main_view_, hdr_, true);
+    if (slot.mirror_queries && slot.mirror_asked == 0 && mirror_in_front_ && (mirror_active_ || mirror_stale_active_)) {
+        // the level's occluders kept the whole mirror from being drawn: as hidden as behind a door
+        const bool now = mirror_active_ && !mirrors_.empty();
+        mirror_sight_ = {now ? mirrors_.front()->mesh : mirror_stale_.mesh, now ? mirrors_.front()->transform : mirror_stale_.transform, camera.position, false};
+    }
     RecordReflectionSample(cmd, *lighting_);
     BindSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
     if (debug_view == DebugView::Lit || debug_view == DebugView::Ambient) {

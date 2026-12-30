@@ -139,6 +139,21 @@ vertices of each bone, moved by the pose); the static depth of a light that is i
 shadows 4.2 -> 2.4 ms, scene 26.0 -> 24.0 ms. With the light culling 22.5 ms, the slowest 1% of the frames 39.8 -> 31.8 ms, and no late frame
 (before: 16 of 518). 11,100 maps on six floors compared with full redraws: not a texel differs. `PT_SHADOW_PARTIAL=0` for A/B runs.
 
+**A cheaper mirror** (1.0.3). Facing the bathroom mirror took 15.3 ms of the scene's 38.7 ms (Switch Lite, floor f060, flashlight on, 896x504, GPU
+921 MHz, memory 1600 MHz): the room once more for the reflection, and shadow maps of its own for up to four lights, because the player's body only
+shows in the mirror. Now 10.7 of 34.1 ms:
+
+* the reflection is drawn only inside the mirror's outline, about 60% of its square (`PT_MIRROR_CROP=0`);
+* a light that is shadowed in the main view too, and that nothing seen only in the mirror reaches, uses the same map; the others get a copy of it
+  with the body drawn on top (`PT_MIRROR_SHADOWS=0`);
+* while a wall or a closed door hides the whole mirror (an occlusion query around it, two frames old), its reflection is not drawn
+  (`PT_MIRROR_SIGHT=0`);
+* the pieces of a model have bounds of their own for the camera views; they had the whole model's, and for the house that is the whole house
+  (`PT_PIECE_BOUNDS=0`). The main view gains too: G-buffer 3.75 -> 3.2 ms here. 21,000 pieces drawn anyway on a tour through the hallway's
+  triggers: none that this leaves out had a pixel on screen.
+
+With frame generation (GPU 1152, memory 2000 MHz) the same view went from 194 late frames of 892, 27 fps, to none of 990. `=0` turns each off for
+A/B runs.
 **Loop doors and cutscenes without freezes** (1.0.3). Every loop door stopped the game for 130 to 210 ms, up to 0.3 s in a long session, and a
 cutscene for up to 0.2 s the first time it started. All of it was work on the game thread that did not have to be there:
 
