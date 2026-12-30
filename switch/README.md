@@ -105,7 +105,7 @@ shadows 1.2-1.7 ms; the log prints the lighting split every 10 s ("lighting pass
 GPU shares the console's memory, and handheld mode runs it at 1331 MHz. At 1152 MHz GPU the same view took 30.5 ms of scene GPU time at
 1331 MHz memory and 28.0 ms at 1600 MHz (the docked rate); the overclocked memory of a Horizon OC setup took it to about 24 ms. Raise the
 memory together with the GPU in the clock manager; the game's Automatic clock keeps it at 1600 MHz or more while it raises the GPU (never
-lowering a higher setting), and goes higher with the **Automatic memory ceiling**. With 1.0.3, 896x504 and the GPU at 921 MHz, the hallway took
+lowering a higher setting), and goes higher with the **Automatic memory ceiling**. With 1.1.0, 896x504 and the GPU at 921 MHz, the hallway took
 23.1 ms at 1600 MHz and 21.4 ms at 2000 MHz. The half-resolution light shader works in world space since 2026-11-01 (no per-light matrix transforms): 6.4 -> 5.5 ms.
 
 The probes (baked spherical-harmonic light in boxes, 63 in the hallway, 51-64 of them in view) were drawn as one box each, and every pixel a
@@ -125,21 +125,21 @@ behind occluders, G-buffer 5.3 -> 4.7 ms, scene 28.6 -> 27.95 ms; facing the wal
 ms, scene 27.65 -> 26.7 ms. Screenshots with and without differ only by the usual frame-to-frame noise. The log prints the counts every 10 s
 ("models:").
 
-**Lights per subgroup** (1.0.3). The half-resolution light pass ran every listed light at every pixel up to the test that turns most of them
+**Lights per subgroup** (1.1.0). The half-resolution light pass ran every listed light at every pixel up to the test that turns most of them
 away. As for the probes, a subgroup of 32 pixels now spans a world box, its lanes test the lights against that box side by side, and it walks
 only those that can reach it (`light_all_half_sg.frag`, `light_all_half_lean_sg.frag`). The tests are the pixels' own, at the box's most
 favourable point, so no light is lost. Switch Lite, hallway f040 with the camera turning, 896x504, GPU 921 MHz, memory 2000 MHz: lighting
 8.4 -> 6.3 ms, scene GPU time 26.0 -> 24.0 ms. Read back on the console and compared with the shaders without the culling, 3,000 frames on six
 floors: every pixel the same. `PT_LIGHT_CULL=0` for A/B runs.
 
-**Partial shadow updates** (1.0.3). A shadow map that something moves through got its whole tile of saved static depth copied back in every
+**Partial shadow updates** (1.1.0). A shadow map that something moves through got its whole tile of saved static depth copied back in every
 frame, and lights changed tiles whenever their order of importance changed, which drew all their casters again. A light now keeps its tiles
 while no other light needs them, and only the part of a tile that moving casters were drawn into is copied back (from the boxes around the
 vertices of each bone, moved by the pose); the static depth of a light that is itself moving is not saved until it holds still. Same place:
 shadows 4.2 -> 2.4 ms, scene 26.0 -> 24.0 ms. With the light culling 22.5 ms, the slowest 1% of the frames 39.8 -> 31.8 ms, and no late frame
 (before: 16 of 518). 11,100 maps on six floors compared with full redraws: not a texel differs. `PT_SHADOW_PARTIAL=0` for A/B runs.
 
-**A cheaper mirror** (1.0.3). Facing the bathroom mirror took 15.3 ms of the scene's 38.7 ms (Switch Lite, floor f060, flashlight on, 896x504, GPU
+**A cheaper mirror** (1.1.0). Facing the bathroom mirror took 15.3 ms of the scene's 38.7 ms (Switch Lite, floor f060, flashlight on, 896x504, GPU
 921 MHz, memory 1600 MHz): the room once more for the reflection, and shadow maps of its own for up to four lights, because the player's body only
 shows in the mirror. Now 10.7 of 34.1 ms:
 
@@ -154,7 +154,8 @@ shows in the mirror. Now 10.7 of 34.1 ms:
 
 With frame generation (GPU 1152, memory 2000 MHz) the same view went from 194 late frames of 892, 27 fps, to none of 990. `=0` turns each off for
 A/B runs.
-**Loop doors and cutscenes without freezes** (1.0.3). Every loop door stopped the game for 130 to 210 ms, up to 0.3 s in a long session, and a
+
+**Loop doors and cutscenes without freezes** (1.1.0). Every loop door stopped the game for 130 to 210 ms, up to 0.3 s in a long session, and a
 cutscene for up to 0.2 s the first time it started. All of it was work on the game thread that did not have to be there:
 
 - Unloading the old hallway built the collision of the rest again (50 ms at 1785 MHz, 125 at 1020). Its pieces are now switched off in the
@@ -172,9 +173,10 @@ Switch Lite, hallway f040, nine loop doors in 122 s, 896x504, GPU 921 MHz, memor
 ms. Checked on the console: hallways that took over the old one's data against a new parse field by field, the kept collision against a new
 build with 72,000 rays and spheres: no difference.
 
-**Uploads that nobody waits for** (1.0.3). A texture or a mesh loaded while playing was copied with a submission the game thread waited for,
+**Uploads that nobody waits for** (1.1.0). A texture or a mesh loaded while playing was copied with a submission the game thread waited for,
 behind the frame the GPU was drawing. The copy is now left alone; what reads the result is submitted later on the same queue, behind the
 barrier the copy ends with. 73 models that load while playing: 148 -> 83 ms.
+
 **Door stutter and post-processing** (Luke Warner). A change of the scene size (the adaptive size, a door scene) no longer waits for the GPU:
 the old targets are kept until the frame still in flight is done. The lens flare target is cleared and read only on frames that draw a
 flare; when no anti-aliasing, depth of field or motion blur runs between the tonemap and the colour LUT, the tonemap pass applies the LUT

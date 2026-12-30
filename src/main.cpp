@@ -1404,7 +1404,7 @@ void DrawSwitchSection(App& app) {
                                                   : "Every frame stays on screen two VBlanks: a steady 30 fps.");
     }
     // frame generation is built for one scene size: with it on, every size step reopened its context (~25 ms) on top of the new targets, a
-    // 80-100 ms frame every few seconds (OLED, 1.0.3 play test): the size stays fixed while it is on (the automatic clock still follows)
+    // 80-100 ms frame every few seconds (OLED play test): the size stays fixed while it is on (the automatic clock still follows)
     ImGui::BeginDisabled(g_switch_gfx.frame_gen);
     ImGui::Checkbox("Dynamic resolution", &g_switch_gfx.dynamic);
     ImGui::EndDisabled();
@@ -5674,7 +5674,7 @@ void ReadSwitchClockConfig(int& argc, char** argv) {
             std::fprintf(stderr, "switch: test setting %s\n", line.c_str());
         }
     }
-    bool has_min_size = false;  // switch.ini is from 1.0.3 or later
+    bool has_min_size = false;  // switch.ini is from 1.1.0 or later
     for (const char* path : {"sdmc:/switch/pt/switch.ini", "sdmc:/switch/pt/clocks.ini"}) {
         std::ifstream in(path);
         std::string line;
