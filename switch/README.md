@@ -59,7 +59,9 @@ debug", has:
   below the clock the system or the clock manager gives, and reads the clock back every half second: when that setting changes while playing
   (switched off in the overlay, say), Automatic follows it and takes over from there. While it holds the GPU above that floor it keeps the
   memory at `mem_max_mhz` at least (the **Automatic memory ceiling**, default 1600 MHz, the console's own docked rate, which every console
-  runs; more only with a memory overclock that holds on the console); back at the floor it hands both back.
+  runs; more only with a memory overclock that holds on the console); back at the floor it hands both back. With frame generation on it goes
+  by the GPU time of the whole frame, the generated image included, and by 4 ms less than the budget: the two images of a frame are shown one
+  VBlank apart, and frames came late from about 26 ms on (0.4 late frames in 10 s below that, 10 above 28 ms, in a 28 minute playthrough);
   **Automatic also runs the CPU clock** the same way, from the game thread's share of each frame (the frame interval minus its waits for the GPU and the display): over 80% of the frame, or a frame over
   three frame times (a stage load, pipeline builds, which go straight to the ceiling), raises it; 3 s with room steps it down. Its ceiling
   is `cpu_max_mhz` (default 1887 MHz; above 1785 MHz, the console's own boost rate, it needs a clock manager). Switch Lite, hallway, 1024x576 with frame
@@ -79,7 +81,7 @@ debug", has:
 * **Frame generation (LSFG, 30 -> 60 fps)**: every rendered frame is shown after one generated between it and the previous one, so the screen
   gets 60 images a second from a 30 fps game. It needs **your own copy of `Lossless.dll`** (from the Lossless Scaling application) at
   `sdmc:/switch/pt/lsfg/Lossless.dll`: its frame-generation shaders are read from it at run time and nothing of it is shipped here. The generator
-  (`third_party/lsfg-vk`, GPL-3.0-or-later, as used by NetherSX2_nx) costs about 3 ms a frame at 960x540 with the default motion flow of 2.0, keeps
+  (`third_party/lsfg-vk`, GPL-3.0-or-later, as used by NetherSX2_nx) costs about 4 ms of GPU time a frame at 896x504 and 1152 MHz (with the second composite) with the default motion flow of 2.0, keeps
   the 30 fps lock and a fixed scene size (up to the screen's own 1280x720), adds one VBlank of delay and can smear fast motion. The first
   start with it builds its pipelines (several seconds), later starts take a fraction of a second. Off by default; **Motion flow** (higher = cheaper, coarser) applies at the next start.
 * **Fidelity preset**: the game's Original (PS4) graphics preset with full-resolution lights, probes and effects, no sharpening, full-size textures

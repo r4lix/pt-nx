@@ -5234,17 +5234,26 @@ int RunGame(App& app, pt::Vfs& vfs) {
                         if (clock_settle > 0) {
                             --clock_settle;
                         } else {
-                            const double gpu = app.scene.Stats().gpu_ms;
+                            // Frame generation shares the GPU (the in-between image, a second composite) and needs the frame done earlier, as its two
+                            // images go to the display one VBlank apart: frames came late from about 26 ms of GPU time for all of it on, where a
+                            // scene alone has 30. So the whole frame is measured then, and held against a budget 4 ms lower. (It was the scene plus a
+                            // guess about a third too low against the scene's budget: the clock stepped down until frames were late.)
+                            const bool generating = g_switch_gfx.frame_gen;
+                            static bool was_generating = false;
+                            if (generating != was_generating) {
+                                was_generating = generating;
+                                clock_count = 0;  // times of the other kind
+                            }
+                            const double scene_gpu = app.scene.Stats().gpu_ms;
+                            const double gpu = generating ? std::max(scene_gpu, static_cast<double>(app.renderer.Timing().gpu_ms)) : scene_gpu;
                             const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
                             clock_hist[clock_pos] = gpu;
                             clock_pos = (clock_pos + 1) % kHistory;
                             clock_count = std::min(clock_count + 1, kHistory);
-                            const double budget = g_switch_gfx.lock30 ? g_switch_gfx.target_ms : 14.0;
+                            const double budget = g_switch_gfx.lock30 ? g_switch_gfx.target_ms - (generating ? 4.0 : 0.0) : 14.0;
+                            const double step_down = generating ? 0.90 : 0.80;  // of the budget, at the next rate down
                             const unsigned mhz = rates[clock_index];
-                            // frame generation shares the GPU: ~3 ms at 960x540 and 1152 MHz, scaled by size and clock
-                            const VkExtent2D e = app.renderer.RenderExtent();
-                            const double lsfg = g_switch_gfx.frame_gen ? 3.0 * (static_cast<double>(e.width) * e.height) / (960.0 * 540.0) : 0.0;
-                            const auto cost_at = [&](double scene, unsigned to) { return scene * mhz / to + lsfg * 1152.0 / to; };
+                            const auto cost_at = [&](double cost, unsigned to) { return cost * mhz / to; };
                             const auto last = [&](int n) {
                                 std::array<double, kHistory> v{};
                                 for (int i = 0; i < n; ++i) v[i] = clock_hist[(clock_pos - 1 - i + kHistory) % kHistory];
@@ -5269,16 +5278,16 @@ int RunGame(App& app, pt::Vfs& vfs) {
                             }
                             if (target == clock_index && clock_count >= kHistory) {
                                 const double p90 = last(kHistory)[kHistory * 9 / 10];
-                                if (clock_index > base_index && now_s >= down_blocked_until && cost_at(p90, rates[clock_index - 1]) < budget * 0.80) {
+                                if (clock_index > base_index && now_s >= down_blocked_until && cost_at(p90, rates[clock_index - 1]) < budget * step_down) {
                                     target = clock_index - 1;
                                 }
                                 clock_count = 0;
                             }
                             if (target != clock_index) {
                                 const unsigned now = request_rate(target);
-                                pt::LogInfo("switch: gpu clock {} -> {} MHz (now {}{}), scene gpu {:.1f} ms, budget {:.1f}{}", mhz, rates[target], now,
-                                            g_clock_config.applied_mhz == 0 ? ", the clock manager's own" : "", gpu, budget,
-                                            lsfg > 0.0 ? " (frame generation)" : "");
+                                pt::LogInfo("switch: gpu clock {} -> {} MHz (now {}{}), {} gpu {:.1f} ms, budget {:.1f}", mhz, rates[target], now,
+                                            g_clock_config.applied_mhz == 0 ? ", the clock manager's own" : "", generating ? "whole frame (frame generation)" : "scene",
+                                            gpu, budget);
                                 clock_index = target;
                                 clock_settle = 45;  // ~1.5 s between clock changes
                                 clock_count = 0;
