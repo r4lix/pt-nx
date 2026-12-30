@@ -98,7 +98,7 @@ void LogSetFile(const char* path) {
     if (g_log_file) {
         std::fclose(g_log_file);
     }
-    g_log_file = std::fopen(path, "w");
+    g_log_file = path ? std::fopen(path, "w") : nullptr;
 #ifdef PT_SWITCH
     if (g_log_file) {
         static char buffer[128 * 1024];

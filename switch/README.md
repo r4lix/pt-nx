@@ -47,6 +47,8 @@ debug", has:
 
 * live fps, scene GPU time, render size, GPU and CPU clocks, per-pass times;
 * **Show fps and resolution**: fps, scene size and GPU time in the top left corner;
+* **Log file (pt.log)**: on by default. Off, nothing more is written to `pt.log`, and the next starts only put a line in it that says so. Kept at
+  once, without **Save Switch settings**;
 * **Lock 30 fps**: every frame stays on screen two VBlanks (a steady 30 fps). Off, the resolution controller aims for 60 fps;
 * **Dynamic resolution** and the scene GPU budget (locked mode): the scene render size follows the measured GPU time; or pick a fixed size.
   With the 30 fps lock it goes no lower than `min_size` in switch.ini (default 896x504: below it the picture turns blocky; past the
@@ -87,7 +89,7 @@ debug", has:
 * **Fidelity preset**: the game's Original (PS4) graphics preset with full-resolution lights, probes and effects, no sharpening, full-size textures
   and a 1280x720 scene, without the 30 fps lock (about 10-15 fps in the busiest rooms); the same button returns to the performance preset.
 * **Save Switch settings** writes `sdmc:/switch/pt/switch.ini` (`lock30`, `size`, `budget_ms`, `dynamic`, `overlay`, `effects`, `gpu_mhz`,
-  `max_mhz`, `cpu_max_mhz`, `mem_max_mhz`, `auto`, `frame_gen`, `lsfg_flow`, `fidelity`, `min_size`, `aa`, `shadow_tile`).
+  `max_mhz`, `cpu_max_mhz`, `mem_max_mhz`, `auto`, `frame_gen`, `lsfg_flow`, `fidelity`, `min_size`, `aa`, `shadow_tile`, `log`).
 
 ## Performance
 

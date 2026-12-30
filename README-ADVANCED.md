@@ -48,7 +48,8 @@ in C++ and Vulkan. It runs from the homebrew menu on a console with Atmosphère 
 | `/switch/pt/photos/` | pictures from the photo mode |
 | `/switch/pt/licenses/` | the licence texts |
 
-`pt.log` is the first thing to look at when something goes wrong, and the file to attach to a bug report.
+`pt.log` is the first thing to look at when something goes wrong, and the file to attach to a bug report. **Log file** in the
+Minus menu turns it off.
 
 ## Overclock and the automatic clock
 

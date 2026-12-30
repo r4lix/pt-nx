@@ -10,7 +10,7 @@ namespace pt {
 enum class LogLevel { Debug, Info, Warn, Error };
 
 void LogWrite(LogLevel level, std::string_view text);
-void LogSetFile(const char* path);
+void LogSetFile(const char* path);  // starts the file anew; nullptr: no file from now on
 void LogSetTick(uint64_t tick);
 double LogSeconds();  // seconds since the first log line (the time printed in the log)
 

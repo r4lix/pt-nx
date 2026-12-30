@@ -168,6 +168,7 @@ constexpr int kSwitchLevels = static_cast<int>(sizeof(kSwitchSizes) / sizeof(kSw
 struct SwitchGfx {
     bool dynamic = true;       // dynamic resolution: the scene render size follows the measured GPU time
     bool overlay = false;      // fps, scene size and GPU time in the corner of the screen
+    bool log = true;           // write pt.log
     bool lock30 = true;        // every image stays on screen 2 VBlanks: a steady 30 fps (swap interval 2)
     int level = 4;             // index into kSwitchSizes: the current size (the start size and the manual size), 4 = 960x540
     bool frame_gen = false;    // LSFG frame generation (30 -> 60): needs the user's Lossless.dll on the SD card
@@ -179,6 +180,7 @@ struct SwitchGfx {
     int min_level = 5;         // with the 30 fps lock the dynamic size goes no lower than this (5 = 896x504: below it the picture turns blocky); switch.ini min_size
 };
 SwitchGfx g_switch_gfx;
+std::filesystem::path g_log_path;  // pt.log, for the Minus menu's tick box
 
 // What the 30 fps lock and the adaptive size go back to when frame generation, which needs the lock and a fixed size, is turned off: their values
 // from before it was turned on, or those of a preset picked since. After a restart with it on: the defaults (the fidelity preset's with that on).
@@ -1305,6 +1307,7 @@ void SaveSwitchConfig() {
     out << "effects=" << (pt::game::VfxScene::runtime_disabled ? 0 : 1) << "\n";
     out << "lock30=" << (g_switch_gfx.lock30 ? 1 : 0) << "\n";
     out << "overlay=" << (g_switch_gfx.overlay ? 1 : 0) << "\n";
+    out << "log=" << (g_switch_gfx.log ? 1 : 0) << "\n";
     out << "frame_gen=" << (g_switch_gfx.frame_gen ? 1 : 0) << "\n";
     out << "lsfg_flow=" << g_switch_gfx.lsfg_flow << "\n";
     out << "fidelity=" << (g_switch_gfx.fidelity ? 1 : 0) << "\n";
@@ -1382,6 +1385,18 @@ void ApplyFrameGen(App& app, bool on) {
     SaveSwitchConfig();
 }
 
+// pt.log on or off: at once, and kept for the next starts.
+void ApplyLog(bool on) {
+    if (on) {
+        pt::LogSetFile(g_log_path.string().c_str());
+        pt::LogInfo("pt-port version {} ({}), log turned on in the Minus menu", pt::update::CurrentVersion(), pt::update::Platform());
+    } else {
+        pt::LogInfo("log: turned off in the Minus menu");
+        pt::LogSetFile(nullptr);
+    }
+    SaveSwitchConfig();
+}
+
 void DrawSwitchSection(App& app) {
     if (!ImGui::CollapsingHeader("Switch: performance and debug", ImGuiTreeNodeFlags_DefaultOpen)) return;
     const pt::RenderStats& st = app.scene.Stats();
@@ -1395,6 +1410,9 @@ void DrawSwitchSection(App& app) {
 
     ImGui::SeparatorText("Resolution");
     ImGui::Checkbox("Show fps and resolution", &g_switch_gfx.overlay);
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Log file (pt.log)", &g_switch_gfx.log)) ApplyLog(g_switch_gfx.log);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Helps with bug reports.");
     // frame generation needs the lock (each image stays one VBlank, the pacing is its own): the box stays ticked and greyed while it is on
     ImGui::BeginDisabled(g_switch_gfx.frame_gen);
     ImGui::Checkbox("Lock 30 fps", &g_switch_gfx.lock30);
@@ -5694,6 +5712,7 @@ void ReadSwitchClockConfig(int& argc, char** argv) {
             else if (key == "shadow_tile") g_switch_gfx.shadow_tile = static_cast<int>(std::clamp(value, 512u, 2048u));
             else if (key == "lock30") g_switch_gfx.lock30 = value != 0;
             else if (key == "overlay") g_switch_gfx.overlay = value != 0;
+            else if (key == "log") g_switch_gfx.log = value != 0;
             else if (key == "fidelity") g_switch_gfx.fidelity = value != 0;
             else if (key == "frame_gen") g_switch_gfx.frame_gen = value != 0;
             else if (key == "lsfg_flow") g_switch_gfx.lsfg_flow = std::clamp(std::strtof(line.c_str() + eq + 1, nullptr), 1.0f, 4.0f);
@@ -5923,6 +5942,13 @@ int main(int argc, char** argv) {
         return 3;
     }
     pt::LogInfo("pt-port version {} ({})", pt::update::CurrentVersion(), pt::update::Platform());
+#ifdef PT_SWITCH
+    g_log_path = log_path;
+    if (!g_switch_gfx.log) {  // the file says so, instead of keeping the log of an earlier run
+        pt::LogInfo("log: off, tick \"Log file\" in the Minus menu to turn it on");
+        pt::LogSetFile(nullptr);
+    }
+#endif
 #ifdef _WIN32
     pt::InstallCrashReporting(g_output_dir, PT_BUILD_ID);
     if (const char* test = std::getenv("PT_TEST_CRASH")) {
