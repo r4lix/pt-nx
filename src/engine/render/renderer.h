@@ -49,6 +49,8 @@ public:
     vk::Context& Context() { return ctx_; }
     VkCommandBuffer Cmd() const { return frames_[frame_index_].cmd; }
     const vk::Image& SceneColor() const { return scene_color_; }
+    // counts the creations of the render targets: after a size change a new view can have the handle of a destroyed one
+    uint64_t TargetGeneration() const { return target_generation_; }
     VkExtent2D RenderExtent() const { return {scene_color_.extent.width, scene_color_.extent.height}; }
     uint32_t FrameIndex() const { return frame_index_; }
     static constexpr uint32_t kFramesInFlight = 2;
@@ -167,6 +169,7 @@ private:
     std::vector<std::pair<uint64_t, vk::Image>> retired_images_;
     uint64_t frames_begun_ = 0;
     VkDescriptorSet fg_set_ = VK_NULL_HANDLE;  // the final pass reading the generated image
+    uint64_t target_generation_ = 0;
     VkImageView fg_view_ = VK_NULL_HANDLE;
     VkImageView fg_noise_ = VK_NULL_HANDLE;
     VkPipelineLayout composite_layout_ = VK_NULL_HANDLE;

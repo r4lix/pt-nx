@@ -319,6 +319,7 @@ SceneFilterContext SceneRenderer::FilterContext(VkCommandBuffer cmd, uint32_t la
     context.color_format = kPostTargetFormat;
     context.source = ldr_[0].image.view;
     context.depth_view = depth_.image.view;
+    context.targets = target_generation_;
     context.exposure = exposure_;
     context.frame_index = renderer_->FrameIndex();
     context.layers = layers;

@@ -434,15 +434,17 @@ void VfxPass::RecordForward(const SceneVfxContext& context) {
     VkDescriptorSet forward_set = slot.forward;
     if (context.half_res) {
         forward_set = slot.forward_half;
-        if (slot.half_view != context.depth_view || slot.half_scene != context.scene_copy_view) {
+        if (slot.half_view != context.depth_view || slot.half_scene != context.scene_copy_view || slot.half_targets != context.targets) {
             WriteSet(slot, slot.forward_half, context.depth_view, context.scene_copy_view);
             slot.half_view = context.depth_view;
             slot.half_scene = context.scene_copy_view;
+            slot.half_targets = context.targets;
         }
-    } else if (slot.forward_view != context.depth_view || slot.forward_scene != context.scene_copy_view) {
+    } else if (slot.forward_view != context.depth_view || slot.forward_scene != context.scene_copy_view || slot.forward_targets != context.targets) {
         WriteSet(slot, slot.forward, context.depth_view, context.scene_copy_view);
         slot.forward_view = context.depth_view;
         slot.forward_scene = context.scene_copy_view;
+        slot.forward_targets = context.targets;
     }
     FogBlock fog;
     std::copy(std::begin(context.fog), std::end(context.fog), std::begin(fog.fog));
@@ -486,10 +488,11 @@ void VfxPass::RecordFilter(const SceneFilterContext& context) {
         return;
     }
     FrameSlot& slot = slots_[frame];
-    if (slot.filter_view != context.depth_view || slot.filter_scene != context.source) {
+    if (slot.filter_view != context.depth_view || slot.filter_scene != context.source || slot.filter_targets != context.targets) {
         WriteSet(slot, slot.filter, context.depth_view, context.source);
         slot.filter_view = context.depth_view;
         slot.filter_scene = context.source;
+        slot.filter_targets = context.targets;
     }
     for (const vfx::Layer layer : {vfx::Layer::Flare, vfx::Layer::Screen}) {
         if (!wanted(layer)) {

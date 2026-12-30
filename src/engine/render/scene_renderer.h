@@ -70,6 +70,7 @@ struct SceneVfxContext {
     uint32_t frame_index = 0;
     bool mirrored = false;
     VkImageView scene_copy_view = VK_NULL_HANDLE;
+    uint64_t targets = 0;  // which creation of the scene's images the views are from: a new view can have the handle of a destroyed one
     std::function<void()> copy_scene;
     glm::vec4 fog[8]{};
     uint32_t fog_mode = 0;
@@ -88,6 +89,7 @@ struct SceneFilterContext {
     VkFormat color_format = VK_FORMAT_UNDEFINED;
     VkImageView source = VK_NULL_HANDLE;
     VkImageView depth_view = VK_NULL_HANDLE;
+    uint64_t targets = 0;  // as in SceneVfxContext
     float exposure = 1.0f;
     uint32_t frame_index = 0;
     uint32_t layers = 3;
@@ -724,6 +726,7 @@ private:
     // descriptor sets still name the old images, and the subsurface targets (made again when that pass next runs)
     std::vector<std::pair<uint32_t, std::vector<vk::Image>>> retired_images_;
     uint32_t descriptor_dirty_slots_ = 0;
+    uint64_t target_generation_ = 0;  // counts CreateTargets
     bool sss_stale_ = false;
     uint32_t sss_last_frame_ = 0;
     bool sss_used_ = false;

@@ -150,6 +150,8 @@ bool Renderer::InitImGui(SDL_Window* window) {
 }
 
 bool Renderer::CreateTargets(uint32_t width, uint32_t height) {
+    ++target_generation_;
+    fg_view_ = VK_NULL_HANDLE;  // the generator reopens at the new size: its set is written again whatever handle the new view gets
     const VkExtent3D extent{width, height, 1};
     if (!ctx_.CreateImage(scene_color_, kSceneColorFormat, extent,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {

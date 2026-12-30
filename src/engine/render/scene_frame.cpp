@@ -3240,6 +3240,7 @@ void SceneRenderer::RecordView(VkCommandBuffer cmd, const ViewSetup& view, Rende
             context.fog_mode = 1u;
         }
         context.scene_copy_view = hdr_copy_.image.view;
+        context.targets = target_generation_;
         if (&output == &hdr_) {
             context.copy_scene = [&] { RecordSceneCopy(cmd, output); };
             context.subset = kVfxScene;

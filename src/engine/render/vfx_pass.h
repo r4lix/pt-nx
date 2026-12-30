@@ -53,6 +53,9 @@ private:
         VkImageView filter_view = VK_NULL_HANDLE;
         VkImageView forward_scene = VK_NULL_HANDLE;
         VkImageView filter_scene = VK_NULL_HANDLE;
+        uint64_t forward_targets = 0;
+        uint64_t half_targets = 0;
+        uint64_t filter_targets = 0;
         uint64_t uploaded = 0;
     };
 

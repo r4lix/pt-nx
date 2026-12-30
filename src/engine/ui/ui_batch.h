@@ -71,6 +71,7 @@ private:
         vk::Buffer draws;
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkImageView scene_view = VK_NULL_HANDLE;
+        uint64_t scene_targets = 0;
     };
 
     VkFormat TargetFormat() const;

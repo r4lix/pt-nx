@@ -278,7 +278,7 @@ void UiBatch::Record(VkCommandBuffer cmd, VkExtent2D extent, bool upload) {
         vmaFlushAllocation(renderer_->Context().allocator, frame.draws.allocation, 0, VK_WHOLE_SIZE);
     }
     const VkImageView scene = renderer_->SceneColor().view;
-    if (scene != frame.scene_view) {
+    if (scene != frame.scene_view || renderer_->TargetGeneration() != frame.scene_targets) {
         VkDescriptorImageInfo image_info{clamp_sampler_, scene, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet = frame.set;
@@ -288,6 +288,7 @@ void UiBatch::Record(VkCommandBuffer cmd, VkExtent2D extent, bool upload) {
         write.pImageInfo = &image_info;
         vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
         frame.scene_view = scene;
+        frame.scene_targets = renderer_->TargetGeneration();
     }
     VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
     VkRect2D scissor{{0, 0}, extent};
