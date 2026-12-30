@@ -148,7 +148,8 @@ cutscene for up to 0.2 s the first time it started. All of it was work on the ga
   longer needed is freed 1 ms a tick.
 - Cutscenes read and decoded their stream and models when they started. A worker reads all of them ahead once the first one plays (0.6 s of
   one core, about 100 MB), and the game thread takes them over one a tick. `PT_DEMO_AHEAD=0` for A/B runs.
-- The log went to the SD card 1 KB at a time, 3 to 5 ms each, and a loop door writes 20 KB of it. It now goes out once a second.
+- The log went to the SD card 1 KB at a time, 3 to 5 ms each and now and then hundreds, and a loop door writes 20 KB of it. A thread of its own
+  writes it now, once a second; warnings and errors go out at once.
 
 Switch Lite, hallway f040, nine loop doors in 122 s, 896x504, GPU 921 MHz, memory 2000 MHz: frames over 40 ms 40 -> 0, the longest 187 -> 36
 ms. Checked on the console: hallways that took over the old one's data against a new parse field by field, the kept collision against a new
