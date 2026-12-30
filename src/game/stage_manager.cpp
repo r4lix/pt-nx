@@ -10,6 +10,7 @@
 #include "engine/assets/fmdl.h"
 #include "engine/core/log.h"
 #include "engine/core/parallel_for.h"
+#include "engine/fs/mods.h"
 
 namespace pt::game {
 namespace {
@@ -182,6 +183,12 @@ StageManager::ParsedStage StageManager::Parse(Vfs& vfs, const std::string& fpk_p
 void StageManager::StartPrefetch(const std::string& fpk_path) {
     DropPrefetch();
     prefetch_path_ = fpk_path;
+    if (std::optional<ParsedStage> spare = TakeSpare(fpk_path)) {
+        std::promise<ParsedStage> ready;
+        ready.set_value(std::move(*spare));
+        prefetch_ = ready.get_future();
+        return;
+    }
     auto known = std::make_shared<KnownAssets>(KnownAssets{models_.Paths(), models_.Textures().Names(), {}});
     for (const auto& [geom_file, lines] : line_cache_) {
         known->geoms.insert(geom_file);
@@ -191,10 +198,58 @@ void StageManager::StartPrefetch(const std::string& fpk_path) {
 
 void StageManager::DropPrefetch() {
     if (prefetch_.valid()) {
-        prefetch_.wait();
+        if (const ParsedStage parsed = prefetch_.get(); parsed.stage) {
+            Retire(*parsed.stage);
+        }
         prefetch_ = {};
     }
     prefetch_path_.clear();
+}
+
+bool StageManager::KeepSpare(Stage& stage) {
+    if (!prefetch_allowed_ || stage.files.empty() || !package_geoms_.contains(stage.package_path) || mods::Active()) {
+        return false;
+    }
+    auto spare = std::make_unique<Stage>();
+    spare->package_path = std::move(stage.package_path);
+    spare->fpk = std::move(stage.fpk);
+    spare->fpkd = std::move(stage.fpkd);
+    spare->files = std::move(stage.files);
+    spare->main = stage.main;
+    spare->scripts = std::move(stage.scripts);
+    spare->file_root = stage.file_root;
+    spares_.push_back(std::move(spare));
+    return true;
+}
+
+std::optional<StageManager::ParsedStage> StageManager::TakeSpare(const std::string& fpk_path) {
+    for (auto it = spares_.begin(); it != spares_.end(); ++it) {
+        if ((*it)->package_path == fpk_path) {
+            ParsedStage parsed;
+            parsed.stage = std::move(*it);
+            parsed.geoms = package_geoms_.at(fpk_path);
+            spares_.erase(it);
+            return parsed;
+        }
+    }
+    return std::nullopt;
+}
+
+// The end of a stage: what its package was parsed into stays as a spare, or is freed bit by bit.
+void StageManager::Retire(Stage& stage) {
+    std::unique_ptr<Stage> old;
+    if (KeepSpare(stage)) {
+        if (spares_.size() <= kSpares) {
+            return;
+        }
+        old = std::move(spares_.front());
+        spares_.erase(spares_.begin());
+    }
+    for (const auto& file : old ? old->files : stage.files) {
+        if (file->file.use_count() == 1) {
+            leaving_.push_back(std::const_pointer_cast<fox2::DataSetFile>(file->file));
+        }
+    }
 }
 
 void StageManager::PrefetchMazeFor(std::string_view floor) {
@@ -233,7 +288,8 @@ std::unique_ptr<Stage> StageManager::Load(const std::string& fpk_path, const std
         prefetch_path_.clear();
     } else {
         DropPrefetch();
-        parsed = Parse(vfs_, fpk_path);
+        std::optional<ParsedStage> spare = TakeSpare(fpk_path);
+        parsed = spare ? std::move(*spare) : Parse(vfs_, fpk_path);
     }
     const auto parsed_at = clock::now();
     for (const std::string& error : parsed.errors) {
@@ -264,6 +320,17 @@ std::unique_ptr<Stage> StageManager::Load(const std::string& fpk_path, const std
     const double upload_before = models_.Textures().UploadMs();
     double models_ms = 0.0;
     double geoms_ms = 0.0;
+    PreGeoms hulls;
+    const auto keep_hull = [&hulls](const std::string& geom_file, const std::vector<GeomTriangle>* hull, bool skipped) {
+        auto [slot, added] = hulls.try_emplace(geom_file);
+        if (added && hull) {
+            auto kept = std::make_shared<PreGeom>();
+            kept->hull = *hull;
+            kept->skipped = skipped;
+            slot->second = std::move(kept);
+        }
+    };
+    const bool new_package = !package_geoms_.contains(fpk_path);
     for (const auto& file : stage->files) {
         for (const auto& placement : file->static_models) {
             const auto model_started = clock::now();
@@ -281,6 +348,9 @@ std::unique_ptr<Stage> StageManager::Load(const std::string& fpk_path, const std
                 piece.geom_file = placement.geom_file;
                 piece.model_file = placement.model_file;
                 if (const auto pre = parsed.geoms.find(placement.geom_file); pre != parsed.geoms.end()) {
+                    if (new_package) {
+                        keep_hull(placement.geom_file, pre->second ? &pre->second->hull : nullptr, pre->second && pre->second->skipped);
+                    }
                     if (pre->second) {
                         if (pre->second->derived) {
                             surface_cache_.try_emplace(placement.geom_file, pre->second->surfaces);
@@ -291,9 +361,14 @@ std::unique_ptr<Stage> StageManager::Load(const std::string& fpk_path, const std
                         piece.lines = LineChecks(placement.geom_file, pre->second->bytes, model);
                         stage->collision.push_back(std::move(piece));
                     }
-                } else if (auto bytes = vfs_.ReadFile(placement.geom_file)) {
+                } else {
+                    auto bytes = vfs_.ReadFile(placement.geom_file);
                     bool skipped = false;
-                    if (LoadGeom(*bytes, {}, piece.triangles, &skipped)) {
+                    const bool read = bytes && LoadGeom(*bytes, {}, piece.triangles, &skipped);
+                    if (new_package) {
+                        keep_hull(placement.geom_file, read ? &piece.triangles : nullptr, skipped);
+                    }
+                    if (read) {
                         piece.surfaces = Surfaces(placement.geom_file, placement.model_file, *bytes, piece.triangles, skipped);
                         piece.lines = LineChecks(placement.geom_file, *bytes, model);
                         stage->collision.push_back(std::move(piece));
@@ -304,6 +379,9 @@ std::unique_ptr<Stage> StageManager::Load(const std::string& fpk_path, const std
         }
     }
     models_.Textures().DropDecoded(adopted);
+    if (new_package) {
+        package_geoms_.emplace(fpk_path, std::move(hulls));
+    }
     const double total_ms = ms(started, clock::now());
     if (total_ms > 5.0) {
         LogInfo("stage: {} loaded in {:.1f} ms main thread (parse {:.1f}{}, models {:.1f}, {} new: tex read {:.1f}, tex upload {:.1f}; "
@@ -360,6 +438,7 @@ void StageManager::RequestUnload(const std::string& label) {
 }
 
 void StageManager::Update() {
+    FreeLeaving();
     if (!deferred_prefetch_.empty() && !CollisionBuildRunning()) {
         const std::string next = std::move(deferred_prefetch_);
         deferred_prefetch_.clear();
@@ -499,6 +578,8 @@ bool StageManager::DeactivateStage(const std::string& label) {
 }
 
 bool StageManager::ChangeStageId(const std::string& from, const std::string& to) {
+    // A new label moves no triangle: collision that is built stays (its owner names, which only the traces read, are renewed by the next build).
+    const bool built = CollisionBuilt();
     DropCollisionBuild();
     auto it = stages_.find(from);
     if (it == stages_.end()) {
@@ -514,7 +595,9 @@ bool StageManager::ChangeStageId(const std::string& from, const std::string& to)
     stage->label = to;
     stages_[to] = std::move(stage);
     MarkVisualsDirty();
-    MarkCollisionDirty();
+    if (!built) {
+        MarkCollisionDirty();
+    }
     LogInfo("stage: {} renamed to {}", from, to);
     return true;
 }
@@ -523,14 +606,40 @@ void StageManager::Unload(std::unique_ptr<Stage> stage) {
     if (!stage) {
         return;
     }
+    const bool built = CollisionBuilt();
     DropCollisionBuild();
     if (on_unloading) {
         on_unloading(*stage);
     }
+    if (built) {
+        // Its pieces are switched off in the built collision instead of building the rest again here (50 ms of the game thread at 1785 MHz, 125 at
+        // 1020, at every loop door). The next load builds it anew in the background.
+        for (const CollisionOwners& owner : collision_owners_) {
+            if (owner.stage == stage.get()) {
+                removed_owners_.push_back({owner.world, owner.line, owner.reflection, owner.piece->lines != nullptr});
+            }
+        }
+        std::erase_if(collision_owners_, [&](const CollisionOwners& owner) { return owner.stage == stage.get(); });
+        MarkGeomDirty();
+    }
     LogInfo("stage: {} (id {}, {}) unloaded", stage->label, stage->id, stage->package_path);
+    Retire(*stage);
     stage.reset();
     MarkVisualsDirty();
-    MarkCollisionDirty();
+    if (!built) {
+        MarkCollisionDirty();
+    }
+}
+
+void StageManager::FreeLeaving() {
+    // not while a stage is parsed: both would wait for the allocator's one lock
+    if (leaving_.empty() || (prefetch_.valid() && prefetch_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
+        return;
+    }
+    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(1000);
+    while (!leaving_.empty() && leaving_.back()->FreeUntil(end)) {
+        leaving_.pop_back();
+    }
 }
 
 bool StageManager::UnloadStage(const std::string& label) {
@@ -838,6 +947,7 @@ void StageManager::BuildCollision(CollisionWorld& world, std::vector<SurfaceTria
     DropCollisionBuild();
     collision_deferrable_ = false;
     built_generation_ = collision_generation_;
+    removed_owners_.clear();
     BuildWorlds(CollisionEntries(), world, lines, reflections, collision_owners_);
     UpdateCollisionActive(world, surfaces, lines, reflections);
     LogDebug("stage: collision {} triangles, {} material surfaces, {} line check triangles ({:.1f} ms)", world.ActiveTriangles(),
@@ -869,6 +979,7 @@ void StageManager::FinishCollisionBuild(CollisionWorld& world, std::vector<Surfa
     std::swap(lines, pending_collision_->lines);
     std::swap(reflections, pending_collision_->reflections);
     std::swap(collision_owners_, pending_collision_->owners);
+    removed_owners_.clear();
     const double built = pending_collision_->milliseconds;
     pending_collision_.reset();
     UpdateCollisionActive(world, surfaces, &lines, &reflections);
@@ -881,6 +992,15 @@ void StageManager::UpdateCollisionActive(CollisionWorld& world, std::vector<Surf
                                          CollisionWorld* reflections) const {
     if (surfaces) {
         surfaces->clear();
+    }
+    for (const RemovedOwner& gone : removed_owners_) {
+        world.SetOwnerActive(gone.world, false);
+        if (lines && gone.lines) {
+            lines->SetOwnerActive(gone.line, false);
+        }
+        if (reflections && gone.lines) {
+            reflections->SetOwnerActive(gone.reflection, false);
+        }
     }
     for (const CollisionOwners& owner : collision_owners_) {
         const BodyState* body = owner.stage->FindBody(owner.piece->entity);

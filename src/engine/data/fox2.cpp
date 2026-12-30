@@ -185,6 +185,28 @@ std::string DataSetFile::Lookup(uint64_t hash) const {
     return hash == 0 ? std::string() : std::format("#{:012X}", hash);
 }
 
+bool DataSetFile::FreeUntil(std::chrono::steady_clock::time_point end) {
+    const auto late = [&] { return std::chrono::steady_clock::now() >= end; };
+    while (!entities_.empty()) {
+        entities_.pop_back();
+        if (late()) {
+            return false;
+        }
+    }
+    const auto drain = [&](auto& map) {
+        while (!map.empty()) {
+            for (int i = 0; i < 32 && !map.empty(); ++i) {
+                map.erase(map.begin());
+            }
+            if (late()) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return drain(by_address_) && drain(by_name_) && drain(by_short_name_) && drain(strings_);
+}
+
 const Entity* DataSetFile::ByAddress(uint64_t address) const {
     auto it = by_address_.find(address);
     return it == by_address_.end() ? nullptr : &entities_[it->second];

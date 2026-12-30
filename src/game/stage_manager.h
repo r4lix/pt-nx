@@ -48,8 +48,8 @@ struct Stage {
     bool active = false;
     std::shared_ptr<FoxPackage> fpk;
     std::shared_ptr<FoxPackage> fpkd;
-    std::vector<std::unique_ptr<StageData>> files;
-    StageData* main = nullptr;
+    std::vector<std::unique_ptr<const StageData>> files;  // const: a stage that goes away leaves them to the next one from its package
+    const StageData* main = nullptr;
     std::vector<StageScript> scripts;
     glm::mat4 file_root{1.0f};
     glm::mat4 runtime_root{1.0f};
@@ -167,10 +167,11 @@ private:
         std::shared_ptr<const std::vector<GeomTriangle>> surfaces;
         std::shared_ptr<const std::vector<GeomTriangle>> lines;
     };
+    using PreGeoms = std::unordered_map<std::string, std::shared_ptr<const PreGeom>>;
     struct ParsedStage {
         std::unique_ptr<Stage> stage;
         std::vector<std::string> errors;
-        std::unordered_map<std::string, std::shared_ptr<const PreGeom>> geoms;
+        PreGeoms geoms;
         std::unordered_map<std::string, std::shared_ptr<FmdlModel>> models;
         std::vector<std::pair<std::string, std::shared_ptr<FtexTexture>>> textures;
     };
@@ -191,6 +192,7 @@ public:
         prefetch_allowed_ = allowed;
         if (!allowed) {
             DropPrefetch();
+            spares_.clear();
         }
     }
 private:
@@ -204,6 +206,12 @@ private:
     static std::shared_ptr<const std::vector<GeomTriangle>> BuildLines(std::span<const uint8_t> geom, std::span<const glm::vec3> positions);
     void Place(Stage& stage, const glm::mat4& runtime_root);
     void Unload(std::unique_ptr<Stage> stage);
+    // What a package was parsed into goes from a stage that leaves to the next one that loads from it. Parsing the same hallway again for every
+    // loop and freeing the old one were 5,400 entities with 54,000 properties each time.
+    bool KeepSpare(Stage& stage);
+    std::optional<ParsedStage> TakeSpare(const std::string& fpk_path);
+    void Retire(Stage& stage);
+    void FreeLeaving();
     void DropCollisionBuild();
 
     struct CollisionOwners {
@@ -242,12 +250,25 @@ private:
     std::unordered_map<std::string, std::shared_ptr<const std::vector<GeomTriangle>>> line_cache_;
     std::unordered_map<std::string, std::shared_ptr<const std::vector<GeomTriangle>>> walk_cache_;
     std::unique_ptr<Stage> resident_;
+    static constexpr size_t kSpares = 3;
+    std::vector<std::unique_ptr<Stage>> spares_;  // only what comes from the package (KeepSpare), the oldest first
+    std::unordered_map<std::string, PreGeoms> package_geoms_;  // by package: the collision hulls of its models
+    std::vector<std::shared_ptr<fox2::DataSetFile>> leaving_;  // files nobody needs any more, freed a little every tick (FreeLeaving)
     uint32_t next_id_ = 1;
     uint64_t generation_ = 1;
     uint64_t collision_generation_ = 1;
     uint64_t geom_generation_ = 0;
     uint64_t built_generation_ = 0;
     std::vector<CollisionOwners> collision_owners_;
+    // pieces of the stages unloaded since the collision was built, switched off in it (UpdateCollisionActive)
+    struct RemovedOwner {
+        uint32_t world = 0;
+        uint32_t line = 0;
+        uint32_t reflection = 0;
+        bool lines = false;
+    };
+    std::vector<RemovedOwner> removed_owners_;
+    bool CollisionBuilt() const { return !pending_collision_ && collision_generation_ == built_generation_; }
     std::unique_ptr<PendingCollision> pending_collision_;
     bool collision_deferrable_ = false;
     bool prefetch_allowed_ = true;

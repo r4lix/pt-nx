@@ -96,7 +96,7 @@ struct SoundSourcePlacement {
 
 struct StageData {
     std::string package_path;
-    std::shared_ptr<fox2::DataSetFile> file;
+    std::shared_ptr<const fox2::DataSetFile> file;
     glm::mat4 root{1.0f};
     bool has_root = false;
     std::map<std::string, glm::mat4> connectors;
@@ -109,7 +109,7 @@ struct StageData {
     std::vector<SoundSourcePlacement> sound_sources;
 };
 
-std::unique_ptr<StageData> BuildStageData(std::shared_ptr<fox2::DataSetFile> file, std::string package_path);
+std::unique_ptr<StageData> BuildStageData(std::shared_ptr<const fox2::DataSetFile> file, std::string package_path);
 void LogStageData(const StageData& stage);
 
 }

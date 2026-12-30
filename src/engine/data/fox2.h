@@ -3,6 +3,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -59,6 +60,9 @@ struct Entity {
 class DataSetFile {
 public:
     bool Load(std::string name, std::span<const uint8_t> data);
+    // Frees the contents until the given time and tells whether nothing is left: a hallway is 5,400 entities with 54,000 properties, 55 to 125 ms
+    // of a Switch core when they all go at once.
+    bool FreeUntil(std::chrono::steady_clock::time_point end);
 
     const std::string& Name() const { return name_; }
     const std::vector<Entity>& Entities() const { return entities_; }

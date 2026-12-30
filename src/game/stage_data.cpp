@@ -45,7 +45,7 @@ TrapCondition BuildCondition(const fox2::DataSetFile& file, const fox2::Entity& 
 
 }
 
-std::unique_ptr<StageData> BuildStageData(std::shared_ptr<fox2::DataSetFile> file, std::string package_path) {
+std::unique_ptr<StageData> BuildStageData(std::shared_ptr<const fox2::DataSetFile> file, std::string package_path) {
     auto stage = std::make_unique<StageData>();
     stage->package_path = std::move(package_path);
     stage->file = file;
